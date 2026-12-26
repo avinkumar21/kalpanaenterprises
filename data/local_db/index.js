@@ -24,8 +24,10 @@ const rootDir = path.resolve(__dirname, '../../');
 const storageDirs = ['incoming', 'processed', 'archive', 'failed', 'logs'].map(d => path.join(rootDir, 'storage', d));
 storageDirs.forEach(dir => { if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true }); });
 
-// Load default settings
-const defaultSettingsPath = path.join(rootDir, 'config', 'default-settings.json');
+// Load default settings from configs/ (fallback to legacy config/ if present)
+const configsSettingsPath = path.join(rootDir, 'configs', 'default-settings.json');
+const legacySettingsPath = path.join(rootDir, 'config', 'default-settings.json');
+const defaultSettingsPath = fs.existsSync(configsSettingsPath) ? configsSettingsPath : legacySettingsPath;
 const defaultSettings = fs.existsSync(defaultSettingsPath) ? JSON.parse(fs.readFileSync(defaultSettingsPath, 'utf8')) : {};
 
 if (useSqlite) {

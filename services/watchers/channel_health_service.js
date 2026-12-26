@@ -4,9 +4,10 @@ const http = require('http');
 const https = require('https');
 const db = require('../database/index.js');
 const Logger = require('../logs/logger.js');
+const printConfig = require('../../configs/print.config.js');
+const PrinterManager = require('../print/drivers/printer_manager.js');
 
-const rootDir = path.resolve(__dirname, '../../');
-const logsDir = path.join(rootDir, 'logs');
+const logsDir = printConfig.LOGS_DIR;
 if (!fs.existsSync(logsDir)) {
     fs.mkdirSync(logsDir, { recursive: true });
 }
@@ -19,9 +20,9 @@ let currentDiagnostics = {
         wifi: {
             name: 'Shop Wi-Fi / Local LAN',
             status: 'CHECKING',
-            url: 'http://192.168.31.233:8082/prints?kiosk=true#upload',
-            ip: '192.168.31.233',
-            port: 8082,
+            url: `http://${printConfig.SHOP_DESKTOP_IP}:${printConfig.SECONDARY_PORT}/prints?kiosk=true#upload`,
+            ip: printConfig.SHOP_DESKTOP_IP,
+            port: printConfig.SECONDARY_PORT,
             latencyMs: 0,
             lastVerified: null,
             message: 'Initializing local listener check...'
@@ -38,14 +39,20 @@ let currentDiagnostics = {
         email: {
             name: '4G/5G Email Intake Drop',
             status: 'READY',
-            email: 'print@kalpanaenterprise.com',
+            email: printConfig.SHOP_EMAIL,
             lastVerified: new Date().toISOString(),
             message: 'Direct mailto QR code operational.'
         }
     },
+    printers: {
+        hpWifiIp: printConfig.HP_WIFI_IP,
+        hpWifiPort: printConfig.HP_WIFI_PORT,
+        hpTcpReachable: false,
+        hpQueue: printConfig.HP_PRINTER_NAME,
+        epsonQueue: printConfig.EPSON_PRINTER_NAME
+    },
     system: {
         serverPort8082: 'ONLINE',
-        cloudflaredProcess: 'UNKNOWN',
         databaseEngine: 'ONLINE',
         uptimeSeconds: 0
     }
@@ -68,67 +75,44 @@ function writeDailyHealthLog(entry) {
     }
 }
 
-// Test local HTTP endpoint
 function probeLocalHttp(port, endpoint = '/api/v1/health') {
     return new Promise((resolve) => {
         const start = Date.now();
         const req = http.get(`http://127.0.0.1:${port}${endpoint}`, { timeout: 3000 }, (res) => {
-            let data = '';
-            res.on('data', chunk => data += chunk);
+            res.resume();
             res.on('end', () => {
-                const latency = Date.now() - start;
                 resolve({
                     success: res.statusCode === 200,
                     statusCode: res.statusCode,
-                    latencyMs: latency
+                    latencyMs: Date.now() - start
                 });
             });
         });
-
-        req.on('error', (err) => {
-            resolve({ success: false, error: err.message, latencyMs: Date.now() - start });
-        });
-
-        req.on('timeout', () => {
-            req.destroy();
-            resolve({ success: false, error: 'TIMEOUT', latencyMs: 3000 });
-        });
+        req.on('error', (err) => resolve({ success: false, error: err.message, latencyMs: Date.now() - start }));
+        req.on('timeout', () => { req.destroy(); resolve({ success: false, error: 'TIMEOUT', latencyMs: 3000 }); });
     });
 }
 
-// Test public HTTPS Cloudflare tunnel endpoint
 function probeHttpsTunnel(tunnelUrl, endpoint = '/api/v1/health') {
     return new Promise((resolve) => {
         if (!tunnelUrl || !tunnelUrl.startsWith('https://')) {
             return resolve({ success: false, error: 'NO_VALID_TUNNEL_URL', latencyMs: 0 });
         }
-
-        const cleanUrl = tunnelUrl.replace(/\/+$/, '');
-        const target = `${cleanUrl}${endpoint}`;
+        const target = `${tunnelUrl.replace(/\/+$/, '')}${endpoint}`;
         const start = Date.now();
-
         try {
             const req = https.get(target, { timeout: 6000 }, (res) => {
-                let data = '';
-                res.on('data', chunk => data += chunk);
+                res.resume();
                 res.on('end', () => {
-                    const latency = Date.now() - start;
                     resolve({
                         success: res.statusCode === 200,
                         statusCode: res.statusCode,
-                        latencyMs: latency
+                        latencyMs: Date.now() - start
                     });
                 });
             });
-
-            req.on('error', (err) => {
-                resolve({ success: false, error: err.message, latencyMs: Date.now() - start });
-            });
-
-            req.on('timeout', () => {
-                req.destroy();
-                resolve({ success: false, error: 'TUNNEL_TIMEOUT', latencyMs: 6000 });
-            });
+            req.on('error', (err) => resolve({ success: false, error: err.message, latencyMs: Date.now() - start }));
+            req.on('timeout', () => { req.destroy(); resolve({ success: false, error: 'TUNNEL_TIMEOUT', latencyMs: 6000 }); });
         } catch (e) {
             resolve({ success: false, error: e.message, latencyMs: 0 });
         }
@@ -138,22 +122,24 @@ function probeHttpsTunnel(tunnelUrl, endpoint = '/api/v1/health') {
 async function verifyAllChannels() {
     const timestamp = new Date().toISOString();
     const settings = db.getSettings();
-    const shopIp = '192.168.31.233';
-    const currentTunnel = settings.publicTunnelUrl || '';
-    const emailAddress = settings.shopEmail || 'print@kalpanaenterprise.com';
+    const shopIp = printConfig.SHOP_DESKTOP_IP;
+    const currentTunnel = printConfig.NAMED_TUNNEL_URL || settings.publicTunnelUrl || '';
+    const emailAddress = settings.shopEmail || printConfig.SHOP_EMAIL;
 
-    // 1. Verify Local Wi-Fi Channel (Port 8082)
-    const localCheck = await probeLocalHttp(8082, '/api/v1/health');
+    const [localCheck, hpTcpReachable] = await Promise.all([
+        probeLocalHttp(printConfig.SECONDARY_PORT, '/api/v1/health'),
+        PrinterManager.checkHpWifiConnectivity()
+    ]);
+
     const wifiStatus = localCheck.success ? 'ONLINE' : 'DEGRADED';
-    const wifiUrl = `http://${shopIp}:8082/prints?kiosk=true#upload`;
+    const wifiUrl = `http://${shopIp}:${printConfig.SECONDARY_PORT}/prints?kiosk=true#upload`;
 
-    // 2. Verify Mobile 4G/5G Tunnel Channel
     let tunnelStatus = 'OFFLINE';
     let tunnelLatency = 0;
     let tunnelVerified = false;
     let tunnelMessage = 'Tunnel not active or unreachable.';
 
-    if (currentTunnel && currentTunnel.includes('trycloudflare.com')) {
+    if (currentTunnel && currentTunnel.startsWith('https://')) {
         const tunnelCheck = await probeHttpsTunnel(currentTunnel, '/api/v1/health');
         if (tunnelCheck.success) {
             tunnelStatus = 'ONLINE';
@@ -165,20 +151,19 @@ async function verifyAllChannels() {
             tunnelMessage = `Tunnel URL probed but failed: ${tunnelCheck.error || tunnelCheck.statusCode}`;
         }
     } else {
-        tunnelMessage = 'No active Cloudflare tunnel registered in database.';
+        tunnelMessage = 'No active Cloudflare tunnel registered in configuration.';
     }
 
     const tunnelPortalUrl = (tunnelVerified && currentTunnel)
         ? `${currentTunnel.replace(/\/+$/, '')}/prints?kiosk=true#upload`
         : wifiUrl;
 
-    // 3. Verify Email Channel
     const emailUrl = `mailto:${emailAddress}?subject=Customer%20Print%20Order&body=Please%20attach%20your%20document%20(PDF,%20Photos)%20and%20tap%20Send.%20Our%20shop%20engine%20will%20print%20it%20automatically.`;
 
-    const overallStatus = (localCheck.success && tunnelVerified) 
-        ? 'ALL_CHANNELS_ONLINE' 
-        : localCheck.success 
-        ? 'WIFI_ONLINE_TUNNEL_PENDING' 
+    const overallStatus = (localCheck.success && tunnelVerified)
+        ? 'ALL_CHANNELS_ONLINE'
+        : localCheck.success
+        ? 'WIFI_ONLINE_TUNNEL_PENDING'
         : 'CRITICAL';
 
     currentDiagnostics = {
@@ -190,10 +175,10 @@ async function verifyAllChannels() {
                 status: wifiStatus,
                 url: wifiUrl,
                 ip: shopIp,
-                port: 8082,
+                port: printConfig.SECONDARY_PORT,
                 latencyMs: localCheck.latencyMs,
                 lastVerified: localCheck.success ? timestamp : currentDiagnostics.channels.wifi.lastVerified,
-                message: localCheck.success ? `Direct LAN listening on ${shopIp}:8082` : `Local server check failed: ${localCheck.error}`
+                message: localCheck.success ? `Direct LAN configured for ${shopIp}:${printConfig.SECONDARY_PORT}` : `Local server check failed: ${localCheck.error}`
             },
             mobile_tunnel: {
                 name: '4G/5G Cellular Web Tunnel',
@@ -214,6 +199,13 @@ async function verifyAllChannels() {
                 message: `Active mailbox ready to receive customer document drops at ${emailAddress}.`
             }
         },
+        printers: {
+            hpWifiIp: printConfig.HP_WIFI_IP,
+            hpWifiPort: printConfig.HP_WIFI_PORT,
+            hpTcpReachable,
+            hpQueue: printConfig.HP_PRINTER_NAME,
+            epsonQueue: printConfig.EPSON_PRINTER_NAME
+        },
         system: {
             serverPort8082: localCheck.success ? 'ONLINE' : 'OFFLINE',
             databaseEngine: 'ONLINE',
@@ -221,12 +213,12 @@ async function verifyAllChannels() {
         }
     };
 
-    // Log diagnostic summary to daily rolling health log
     writeDailyHealthLog({
         type: 'CHANNEL_HEALTH_SNAPSHOT',
         status: overallStatus,
         wifi: { status: wifiStatus, latency: localCheck.latencyMs },
         mobile_tunnel: { status: tunnelStatus, verified: tunnelVerified, url: currentTunnel, latency: tunnelLatency },
+        hpTcpReachable,
         email: { status: 'READY', address: emailAddress }
     });
 }

@@ -4,41 +4,95 @@ const fs = require('fs');
 const net = require('net');
 const db = require('../../../data/local_db/index.js');
 const Logger = require('../../logs/logger.js');
+const printConfig = require('../../../configs/print.config.js');
 
-const HP_WIFI_STATIC_IP = '192.168.31.2';
+const HP_WIFI_STATIC_IP = printConfig.HP_WIFI_IP;
+const HP_WIFI_PORT = printConfig.HP_WIFI_PORT;
+const HP_PRINTER_NAME = printConfig.HP_PRINTER_NAME;
+const EPSON_PRINTER_NAME = printConfig.EPSON_PRINTER_NAME;
 
-function checkHpWifiConnectivity(ip = HP_WIFI_STATIC_IP, timeoutMs = 1200) {
+function tcpProbe(ip, port, timeoutMs = 1200) {
     return new Promise((resolve) => {
         const sock = new net.Socket();
+        let settled = false;
+        const done = (ok) => {
+            if (settled) return;
+            settled = true;
+            try { sock.destroy(); } catch {}
+            resolve(ok);
+        };
         sock.setTimeout(timeoutMs);
-        sock.connect(9100, ip, () => {
-            sock.destroy();
-            resolve(true);
-        });
-        sock.on('error', () => {
-            const sock80 = new net.Socket();
-            sock80.setTimeout(timeoutMs);
-            sock80.connect(80, ip, () => {
-                sock80.destroy();
-                resolve(true);
-            });
-            sock80.on('error', () => resolve(false));
-            sock80.on('timeout', () => { sock80.destroy(); resolve(false); });
-        });
-        sock.on('timeout', () => {
-            sock.destroy();
-            resolve(false);
-        });
+        sock.connect(port, ip, () => done(true));
+        sock.on('error', () => done(false));
+        sock.on('timeout', () => done(false));
     });
 }
 
-function execPowerShell(script, timeoutMs = 25000) {
+async function checkHpWifiConnectivity(ip = HP_WIFI_STATIC_IP, timeoutMs = 1200) {
+    if (!ip) return false;
+    if (await tcpProbe(ip, HP_WIFI_PORT, timeoutMs)) return true;
+    if (HP_WIFI_PORT !== 631 && await tcpProbe(ip, 631, timeoutMs)) return true;
+    return await tcpProbe(ip, 80, timeoutMs);
+}
+
+function execPowerShell(script, timeoutMs = 25000, extraEnv = {}) {
     return new Promise((resolve, reject) => {
-        execFile('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', script], { timeout: timeoutMs }, (err, stdout, stderr) => {
-            if (err) return reject(err);
-            resolve(stdout.trim());
-        });
+        execFile(
+            'powershell.exe',
+            ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', script],
+            {
+                timeout: timeoutMs,
+                env: { ...process.env, ...extraEnv },
+                maxBuffer: 10 * 1024 * 1024
+            },
+            (err, stdout, stderr) => {
+                if (err) {
+                    const detail = (stderr || stdout || err.message || '').trim();
+                    return reject(new Error(detail));
+                }
+                resolve(stdout.trim());
+            }
+        );
     });
+}
+
+// Parse human page range like "1-3,5" into unique sorted 1-based page numbers bounded by totalPages
+function parsePageRange(pageRange, totalPages) {
+    if (!pageRange || typeof pageRange !== 'string') return null;
+    const cleaned = pageRange.trim().toLowerCase();
+    if (!cleaned || cleaned === 'all') return null;
+    const pages = new Set();
+    for (const part of cleaned.split(',')) {
+        const seg = part.trim();
+        if (!seg) continue;
+        const rangeMatch = seg.match(/^(\d+)\s*-\s*(\d+)$/);
+        if (rangeMatch) {
+            const start = Math.max(1, parseInt(rangeMatch[1], 10));
+            const end = Math.min(totalPages, parseInt(rangeMatch[2], 10));
+            for (let p = start; p <= end; p++) pages.add(p);
+        } else if (/^\d+$/.test(seg)) {
+            const p = parseInt(seg, 10);
+            if (p >= 1 && p <= totalPages) pages.add(p);
+        }
+    }
+    return pages.size > 0 ? Array.from(pages).sort((a, b) => a - b) : null;
+}
+
+function isPrinterReady(printerObj) {
+    if (!printerObj) return false;
+    if (printerObj.isOnline === true) return true;
+    const st = String(printerObj.status || '');
+    return st === 'Ready' || st.startsWith('Ready ');
+}
+
+function isHpQueueName(name = '') {
+    const l = name.toLowerCase();
+    return l.includes('hp') || l.includes('131') || l.includes('133') || l.includes('135') || l.includes('136') || l.includes('137') || l.includes('138');
+}
+
+function isEpsonQueueName(name = '') {
+    const l = name.toLowerCase();
+    return l.includes('epson') || l.includes('l3110');
 }
 
 let cachedStatus = null;
@@ -47,7 +101,11 @@ const CACHE_TTL_MS = 2500;
 
 const PrinterManager = {
     HP_WIFI_IP: HP_WIFI_STATIC_IP,
+    HP_WIFI_PORT,
+    HP_PRINTER_NAME,
+    EPSON_PRINTER_NAME,
     checkHpWifiConnectivity,
+    parsePageRange,
 
     async getAllPrintersLiveStatus(forceRefresh = false) {
         const now = Date.now();
@@ -55,11 +113,9 @@ const PrinterManager = {
             return cachedStatus;
         }
 
+        // Read-only hardware & spooler audit — NEVER deletes operator print jobs during polling
         const script = `
             try {
-                # Auto-clear any stuck/error print jobs from Windows Spooler
-                Get-PrintJob -PrinterName * -ErrorAction SilentlyContinue | Where-Object { $_.JobStatus -like '*Error*' -or $_.JobStatus -like '*Retained*' } | Remove-PrintJob -ErrorAction SilentlyContinue
-
                 $printerMap = @{}
                 $gp = Get-Printer -ErrorAction SilentlyContinue
                 if ($gp) {
@@ -69,45 +125,50 @@ const PrinterManager = {
                             Port = $p.PortName
                             Driver = $p.DriverName
                             Location = $p.Location
-                            WorkOffline = $p.WorkOffline
+                            Shared = [bool]$p.Shared
                         }
                     }
                 }
 
-                # Real-time hardware check: Query PnP Device Manager for physical device presence
-                $pnpPrinters = Get-PnpDevice -Class 'Printer' -ErrorAction SilentlyContinue
-
-                $wmiPrinters = Get-WmiObject -Class Win32_Printer -ErrorAction SilentlyContinue
+                # Check both Printer and PrintQueue PnP classes for Windows 10/11 USB presence
+                $pnpPrinters = Get-PnpDevice -Class 'Printer','PrintQueue','USBDevice' -ErrorAction SilentlyContinue | Where-Object { $_.Present -eq $true }
+                $cimPrinters = Get-CimInstance -ClassName Win32_Printer -ErrorAction SilentlyContinue
 
                 $results = @{}
-                foreach ($w in $wmiPrinters) {
+                foreach ($w in $cimPrinters) {
                     $name = $w.Name
                     $gpInfo = if ($printerMap.ContainsKey($name)) { $printerMap[$name] } else { $null }
-                    $gpStatus = if ($gpInfo) { $gpInfo.Status } else { $null }
+                    $gpStatus = if ($gpInfo) { $gpInfo.Status } else { 'Unknown' }
                     $location = if ($gpInfo) { $gpInfo.Location } else { $w.Location }
                     $workOffline = [bool]$w.WorkOffline
                     $printerStatus = [int]$w.PrinterStatus
                     $extendedStatus = [int]$w.ExtendedPrinterStatus
+                    $portName = [string]$w.PortName
 
-                    $isUsb = $w.PortName -like 'USB*'
+                    $isUsb = $portName -like 'USB*'
                     $pnpPresent = $false
                     if ($isUsb) {
-                        $matchedPnp = $pnpPrinters | Where-Object { 
-                            ($_.FriendlyName -eq $name -or $_.InstanceId -like "*$name*" -or $_.InstanceId -like "*$($w.PortName)*") -and $_.Present -eq $true 
+                        $matchedPnp = $pnpPrinters | Where-Object {
+                            ($_.FriendlyName -eq $name -or $_.FriendlyName -like "*$name*" -or $_.InstanceId -like "*$portName*") -and $_.Status -eq 'OK'
+                        }
+                        # Also check matching USBPRINT device in PnP Printer class
+                        if (-not $matchedPnp) {
+                            $vendorToken = if ($name -match 'EPSON|L3110') { 'EPSON' } elseif ($name -match 'HP|Laser') { 'HP' } else { '' }
+                            if ($vendorToken) {
+                                $matchedPnp = Get-PnpDevice -Class 'Printer','USB' -ErrorAction SilentlyContinue | Where-Object {
+                                    $_.Present -eq $true -and $_.Status -eq 'OK' -and ($_.FriendlyName -like "*$vendorToken*" -or $_.InstanceId -like "*USBPRINT*")
+                                }
+                            }
                         }
                         $pnpPresent = [bool]$matchedPnp
                     }
 
-                    # Physical connection rule:
-                    # USB devices MUST have PnP hardware presence ($pnpPresent == $true) AND not in WorkOffline state
                     $isOnline = $false
                     if ($isUsb) {
-                        $isOnline = $pnpPresent -and (-not $workOffline)
-                    } elseif ($w.PortName -like 'IP_*' -or $w.PortName -like '192.168.*' -or $name -like '*(Wi-Fi)*') {
+                        $isOnline = $pnpPresent -and (-not $workOffline) -and ($gpStatus -ne 'Offline')
+                    } elseif ($portName -like 'IP_*' -or $portName -match '\\d+\\.\\d+\\.\\d+\\.\\d+' -or $name -like '*(Wi-Fi)*') {
                         $isOnline = (-not $workOffline) -and ($gpStatus -ne 'Offline')
-                    } elseif ($workOffline -eq $true -or $gpStatus -eq 'Offline') {
-                        $isOnline = $false
-                    } elseif ($extendedStatus -in @(7, 9, 11) -or $printerStatus -in @(2, 4, 7)) {
+                    } elseif ($workOffline -or $gpStatus -eq 'Offline' -or $extendedStatus -in @(7, 9, 11) -or $printerStatus -in @(2, 4, 7)) {
                         $isOnline = $false
                     } else {
                         $isOnline = $true
@@ -116,7 +177,7 @@ const PrinterManager = {
                     $results[$name] = [PSCustomObject]@{
                         name = $name
                         driverName = $w.DriverName
-                        portName = $w.PortName
+                        portName = $portName
                         location = $location
                         status = if ($isOnline) { "Ready" } else { "Offline" }
                         isOnline = $isOnline
@@ -127,7 +188,7 @@ const PrinterManager = {
                     }
                 }
 
-                $results.Values | ConvertTo-Json -Compress
+                @($results.Values) | ConvertTo-Json -Compress
             } catch {
                 Write-Error $_.Exception.Message
                 exit 1
@@ -136,7 +197,7 @@ const PrinterManager = {
 
         try {
             const [out, isHpWifiAlive] = await Promise.all([
-                execPowerShell(script, 10000),
+                execPowerShell(script, 12000),
                 checkHpWifiConnectivity()
             ]);
 
@@ -144,23 +205,24 @@ const PrinterManager = {
             if (out) {
                 const parsed = JSON.parse(out);
                 const list = (Array.isArray(parsed) ? parsed : [parsed]).filter(Boolean);
-                
+
                 for (const item of list) {
                     const lName = (item.name || '').toLowerCase();
-                    const isHpWifi = lName.includes('wi-fi') || item.portName === `IP_${HP_WIFI_STATIC_IP}` || item.portName?.includes('192.168.');
-                    const isHpUsb = (lName.includes('hp') || lName.includes('131') || lName.includes('135') || lName.includes('138')) && !isHpWifi;
-                    const isEpson = lName.includes('epson') || lName.includes('l3110');
+                    const portName = item.portName || '';
+                    const isHpWifi = lName.includes('(wi-fi)') || portName === `IP_${HP_WIFI_STATIC_IP}` || portName.includes(HP_WIFI_STATIC_IP);
+                    const isHpUsb = isHpQueueName(lName) && !isHpWifi && portName.toUpperCase().startsWith('USB');
+                    const isEpson = isEpsonQueueName(lName);
 
                     if (isHpWifi) {
-                        item.connection = `Wi-Fi (${HP_WIFI_STATIC_IP})`;
-                        item.isOnline = Boolean(isHpWifiAlive && !item.workOffline);
+                        item.connection = `Wi-Fi (${HP_WIFI_STATIC_IP}:${HP_WIFI_PORT})`;
+                        item.isOnline = Boolean(isHpWifiAlive && !item.workOffline && item.gpStatus !== 'Offline');
                         item.status = item.isOnline ? 'Ready (Wi-Fi)' : 'Offline (Wi-Fi Unreachable)';
                     } else if (isHpUsb) {
-                        item.connection = 'USB (Fallback Cable)';
+                        item.connection = `USB (${portName})`;
                         item.isOnline = Boolean(item.pnpPresent && !item.workOffline);
                         item.status = item.isOnline ? 'Ready (USB Cable)' : 'Offline (USB Disconnected)';
                     } else if (isEpson) {
-                        item.connection = 'USB (Spooler)';
+                        item.connection = `USB (${portName || 'Spooler'})`;
                         item.isOnline = Boolean(item.pnpPresent && !item.workOffline);
                         item.status = item.isOnline ? 'Ready (USB Spooler)' : 'Offline (USB Disconnected)';
                     }
@@ -176,225 +238,210 @@ const PrinterManager = {
         }
     },
 
+    async validateStartupHealth() {
+        const statusMap = await this.getAllPrintersLiveStatus(true);
+        const installedNames = Object.keys(statusMap);
+        const hpInstalled = installedNames.includes(HP_PRINTER_NAME);
+        const epsonInstalled = installedNames.includes(EPSON_PRINTER_NAME);
+        const hpTcpReachable = await checkHpWifiConnectivity();
+        const hpEntry = statusMap[HP_PRINTER_NAME];
+        const epsonEntry = statusMap[EPSON_PRINTER_NAME];
+
+        const report = {
+            configuredDefault: HP_PRINTER_NAME,
+            hpInstalled,
+            hpIsWindowsDefault: Boolean(hpEntry && hpEntry.isDefault),
+            hpTcpReachable,
+            hpIp: HP_WIFI_STATIC_IP,
+            hpPort: HP_WIFI_PORT,
+            hpStatus: hpEntry ? hpEntry.status : 'Not Installed',
+            epsonQueue: EPSON_PRINTER_NAME,
+            epsonInstalled,
+            epsonStatus: epsonEntry ? epsonEntry.status : 'Not Installed',
+            installedQueues: installedNames
+        };
+
+        Logger.info('PRINTER_HEALTH', `HP Queue [${HP_PRINTER_NAME}]: installed=${hpInstalled}, default=${report.hpIsWindowsDefault}, tcp9100=${hpTcpReachable} (${report.hpStatus})`);
+        Logger.info('PRINTER_HEALTH', `Epson Queue [${EPSON_PRINTER_NAME}]: installed=${epsonInstalled} (${report.epsonStatus})`);
+        if (!hpInstalled) {
+            Logger.warn('PRINTER_HEALTH', `Configured HP Wi-Fi queue [${HP_PRINTER_NAME}] is NOT installed on this Windows host.`);
+        }
+        if (!epsonInstalled) {
+            Logger.warn('PRINTER_HEALTH', `Configured Epson USB queue [${EPSON_PRINTER_NAME}] is NOT installed on this Windows host.`);
+        }
+        if (!hpTcpReachable) {
+            Logger.warn('PRINTER_HEALTH', `HP Wi-Fi printer at ${HP_WIFI_STATIC_IP}:${HP_WIFI_PORT} is currently unreachable. B&W jobs will be held for retry (no silent Epson fallback).`);
+        }
+        return report;
+    },
+
     async refreshPrintersList() {
         Logger.logPrinterEvent("Scanning system for installed Windows printers with live hardware status...");
         try {
             const statusMap = await this.getAllPrintersLiveStatus(true);
             const rawList = Object.values(statusMap);
 
-            // Filter out virtual/unwanted OS printers
             const unwantedKeywords = ['onenote', 'print to pdf', 'generic', 'text only', 'fax', 'xps', 'root print queue', 'virtual'];
             const physicalPrinters = rawList.filter(p => {
                 const lName = (p.name || '').toLowerCase();
                 const lDriver = (p.driverName || '').toLowerCase();
-                if (unwantedKeywords.some(kw => lName.includes(kw) || lDriver.includes(kw))) {
-                    return false;
-                }
-                return true;
+                return !unwantedKeywords.some(kw => lName.includes(kw) || lDriver.includes(kw));
             });
 
-            // Deduplicate copy duplicates like "EPSON L3110 Series (Copy 1)" when base "EPSON L3110 Series" exists
+            // Prefer exact configured Wi-Fi queue for HP and exact queue for Epson (avoid WSD/Copy duplicates)
             const seenFamilies = new Map();
             for (const p of physicalPrinters) {
                 const lName = (p.name || '').toLowerCase();
-                const lDriver = (p.driverName || '').toLowerCase();
-                const isHp = lName.includes('hp') || lDriver.includes('hp') || lName.includes('131') || lName.includes('135') || lName.includes('138');
-                const isEpson = lName.includes('epson') || lDriver.includes('epson') || lName.includes('l3110');
+                const isHp = isHpQueueName(lName);
+                const isEpson = isEpsonQueueName(lName);
                 const familyKey = isHp ? 'HP' : (isEpson ? 'EPSON' : p.name);
 
                 if (!seenFamilies.has(familyKey)) {
                     seenFamilies.set(familyKey, p);
                 } else {
                     const existing = seenFamilies.get(familyKey);
-                    if (p.status === 'Ready' && existing.status !== 'Ready') {
+                    const pIsPreferred = p.name.toLowerCase() === HP_PRINTER_NAME.toLowerCase() || p.name.toLowerCase() === EPSON_PRINTER_NAME.toLowerCase();
+                    const eIsPreferred = existing.name.toLowerCase() === HP_PRINTER_NAME.toLowerCase() || existing.name.toLowerCase() === EPSON_PRINTER_NAME.toLowerCase();
+                    if (pIsPreferred && !eIsPreferred) {
                         seenFamilies.set(familyKey, p);
-                    } else if (!p.name.includes('(Copy') && existing.name.includes('(Copy')) {
+                    } else if (isPrinterReady(p) && !isPrinterReady(existing) && !eIsPreferred) {
                         seenFamilies.set(familyKey, p);
                     }
                 }
             }
 
-            let list = Array.from(seenFamilies.values()).map(p => ({
+            const list = Array.from(seenFamilies.values()).map(p => ({
                 name: p.name || 'Unknown Printer',
                 driverName: p.driverName || 'Standard Driver',
+                portName: p.portName || '',
                 status: p.isOnline ? (p.status || 'Ready') : 'Offline',
                 isOnline: Boolean(p.isOnline),
                 connection: p.connection || 'USB',
                 isDefault: Boolean(p.isDefault),
-                isPrimary: false,
-                isSecondary: false,
+                isPrimary: p.name.toLowerCase() === HP_PRINTER_NAME.toLowerCase(),
+                isSecondary: p.name.toLowerCase() === EPSON_PRINTER_NAME.toLowerCase(),
                 isFallback: false
             }));
 
-            // Reconcile with admin settings for Primary / Secondary / Fallback
-            const settings = db.getSettings();
-            list.forEach(p => {
-                p.isPrimary = p.name.toLowerCase() === (settings.primaryPrinter || '').toLowerCase();
-                p.isSecondary = p.name.toLowerCase() === (settings.secondaryPrinter || '').toLowerCase();
-                p.isFallback = p.name.toLowerCase() === (settings.fallbackPrinter || '').toLowerCase();
-            });
-
-            if (!list || list.length === 0) {
-                list = [
-                    { name: 'EPSON L3110 Series', driverName: 'EPSON L3110 Series', status: 'Ready', isDefault: false, isPrimary: false, isSecondary: true, isFallback: false },
-                    { name: 'HP Laser MFP 131 133 135-138', driverName: 'HP Laser MFP 131 133 135-138', status: 'Ready', isDefault: true, isPrimary: true, isSecondary: false, isFallback: false }
-                ];
+            // Do not overwrite store with fake "Ready" printers if none are installed locally
+            if (list.length > 0) {
+                db.savePrinters(list);
             }
-
-            db.savePrinters(list);
-            Logger.logPrinterEvent(`Successfully updated printer list (${list.length} devices detected).`);
+            Logger.logPrinterEvent(`Successfully updated printer list (${list.length} physical queue(s) detected).`);
             return list;
         } catch (error) {
             Logger.warn('PRINTER_MANAGER', `System printer detection query fallback: ${error.message}`);
-            let list = db.getPrinters();
-            if (list.length === 0) {
-                list = [
-                    { name: 'EPSON L3110 Series', driverName: 'EPSON L3110 Series', status: 'Ready', isDefault: false, isPrimary: false, isSecondary: true, isFallback: false },
-                    { name: 'HP Laser MFP 131 133 135-138', driverName: 'HP Laser MFP 131 133 135-138', status: 'Ready', isDefault: true, isPrimary: true, isSecondary: false, isFallback: false }
-                ];
-                db.savePrinters(list);
-            }
-            return list;
+            return db.getPrinters();
         }
     },
 
     async resolveActivePrinter(targetPrinter, options = {}) {
-        try {
-            const settings = db.getSettings();
-            const isColorRequested = Boolean(
-                options.colorMode === 'Color' || 
-                options.isColor === true || 
-                String(options.colorMode || '').toLowerCase().includes('color')
-            );
+        const settings = db.getSettings();
+        const isColorRequested = Boolean(
+            options.colorMode === 'Color' ||
+            options.isColor === true ||
+            String(options.colorMode || '').toLowerCase().includes('color')
+        );
 
-            if (!targetPrinter || targetPrinter === 'default' || targetPrinter === 'auto') {
-                targetPrinter = isColorRequested ? 'EPSON L3110 Series' : (settings.defaultPrinter || 'HP Laser MFP 131 133 135-138');
-            }
+        const configuredDefault = settings.defaultPrinter && settings.defaultPrinter.includes('(Wi-Fi)')
+            ? settings.defaultPrinter
+            : HP_PRINTER_NAME;
 
-            const statusMap = await this.getAllPrintersLiveStatus();
-            const installedList = Object.values(statusMap);
-            if (!installedList || installedList.length === 0) return targetPrinter || 'EPSON L3110 Series';
+        if (!targetPrinter || targetPrinter === 'default' || targetPrinter === 'auto') {
+            targetPrinter = isColorRequested ? EPSON_PRINTER_NAME : configuredDefault;
+        }
 
-            // If Color is requested and no specific target or target is a monochrome laser, prioritize Epson L3110
-            if (isColorRequested && (!targetPrinter || targetPrinter.toLowerCase().includes('hp') || targetPrinter.toLowerCase().includes('131') || targetPrinter.toLowerCase().includes('135'))) {
-                const epsonPrinter = installedList.find(p => p.name.toLowerCase().includes('epson') || p.name.toLowerCase().includes('l3110'));
-                if (epsonPrinter) {
-                    Logger.info('PRINTER_MANAGER', `Colour printout requested: Automatically routed job to Color InkTank printer [${epsonPrinter.name}]`);
-                    return epsonPrinter.name;
-                }
-            }
-
-            const tLower = (targetPrinter || '').toLowerCase();
-            const isHp = tLower.includes('hp') || tLower.includes('131') || tLower.includes('133') || tLower.includes('135') || tLower.includes('136') || tLower.includes('138') || tLower.includes('mfp');
-            const isEpson = tLower.includes('epson') || tLower.includes('l3110');
-
-            if (isHp) {
-                // Check if HP Wi-Fi static IP (192.168.31.2) is pingable / reachable
-                const isWifiOnline = await checkHpWifiConnectivity();
-                if (isWifiOnline) {
-                    const wifiPrinter = installedList.find(p => p.name.includes('(Wi-Fi)') || p.portName === `IP_${HP_WIFI_STATIC_IP}`);
-                    if (wifiPrinter && (wifiPrinter.isOnline || (wifiPrinter.status && wifiPrinter.status.includes('Ready')))) {
-                        Logger.info('PRINTER_MANAGER', `HP Printer: Wi-Fi connectivity confirmed to ${HP_WIFI_STATIC_IP}. Routing job to [${wifiPrinter.name}].`);
-                        return wifiPrinter.name;
-                    }
-                }
-                // If Wi-Fi is unreachable, fallback to USB cable connection
-                const usbPrinter = installedList.find(p => (p.name.includes('HP Laser MFP') && !p.name.includes('(Wi-Fi)')) || p.portName === 'USB002');
-                if (usbPrinter) {
-                    Logger.info('PRINTER_MANAGER', `HP Printer: Wi-Fi unreachable. Routing job to direct USB cable fallback [${usbPrinter.name}] (USB002).`);
-                    return usbPrinter.name;
-                }
-            }
-
-            // Step 1: Check if exact match is already Ready (Online)
-            const exactMatch = installedList.find(p => p.name.toLowerCase() === tLower);
-            if (exactMatch && exactMatch.status === 'Ready') {
-                return exactMatch.name;
-            }
-
-            // Step 2: Search for any READY printer candidate belonging to the requested hardware family
-            const onlineFamilyCandidate = installedList.find(p => {
-                const lName = (p.name || '').toLowerCase();
-                const isReady = p.status === 'Ready' || (p.status && p.status.includes('Ready'));
-                if (!isReady) return false;
-                if (isHp && (lName.includes('hp') || lName.includes('131') || lName.includes('133') || lName.includes('135') || lName.includes('136') || lName.includes('138') || lName.includes('mfp'))) return true;
-                if (isEpson && (lName.includes('epson') || lName.includes('l3110'))) return true;
-                return false;
-            });
-
-            if (onlineFamilyCandidate) {
-                Logger.info('PRINTER_MANAGER', `Resolved requested printer [${targetPrinter}] to active ONLINE device [${onlineFamilyCandidate.name}] (${onlineFamilyCandidate.status})`);
-                return onlineFamilyCandidate.name;
-            }
-
-            // Step 3: Fallback to matching driver name or exact match
-            const bestMatch = installedList.find(p => {
-                const lName = (p.name || '').toLowerCase();
-                if (isHp && (lName.includes('hp') || lName.includes('mfp'))) return true;
-                if (isEpson && lName.includes('epson')) return true;
-                return false;
-            });
-
-            return bestMatch ? bestMatch.name : (exactMatch ? exactMatch.name : targetPrinter);
-        } catch (e) {
+        const statusMap = await this.getAllPrintersLiveStatus();
+        const installedList = Object.values(statusMap);
+        if (!installedList || installedList.length === 0) {
             return targetPrinter;
         }
+
+        // Strict color routing: Color jobs route to Epson L3110 USB unless explicitly overridden to another color-capable queue
+        if (isColorRequested && isHpQueueName(targetPrinter)) {
+            const epsonPrinter = installedList.find(p => p.name.toLowerCase() === EPSON_PRINTER_NAME.toLowerCase())
+                || installedList.find(p => isEpsonQueueName(p.name));
+            if (epsonPrinter) {
+                Logger.info('PRINTER_MANAGER', `Color print requested: routed to [${epsonPrinter.name}].`);
+                return epsonPrinter.name;
+            }
+        }
+
+        const tLower = (targetPrinter || '').toLowerCase();
+        const isHp = isHpQueueName(tLower);
+        const isEpson = isEpsonQueueName(tLower);
+
+        if (isHp) {
+            const wifiQueue = installedList.find(p => p.name.toLowerCase() === HP_PRINTER_NAME.toLowerCase())
+                || installedList.find(p => isHpQueueName(p.name) && (p.name.toLowerCase().includes('(wi-fi)') || (p.portName || '').includes(HP_WIFI_STATIC_IP)));
+            if (wifiQueue) {
+                return wifiQueue.name;
+            }
+            // Only fall back to HP USB if explicitly configured AND physically present
+            if (printConfig.HP_FALLBACK_USB_NAME) {
+                const usbQueue = installedList.find(p => p.name.toLowerCase() === printConfig.HP_FALLBACK_USB_NAME.toLowerCase() && isPrinterReady(p));
+                if (usbQueue) {
+                    Logger.info('PRINTER_MANAGER', `Using configured HP USB fallback queue [${usbQueue.name}].`);
+                    return usbQueue.name;
+                }
+            }
+            return HP_PRINTER_NAME;
+        }
+
+        if (isEpson) {
+            const exactEpson = installedList.find(p => p.name.toLowerCase() === EPSON_PRINTER_NAME.toLowerCase())
+                || installedList.find(p => isEpsonQueueName(p.name));
+            return exactEpson ? exactEpson.name : EPSON_PRINTER_NAME;
+        }
+
+        const exactMatch = installedList.find(p => p.name.toLowerCase() === tLower);
+        if (exactMatch && isPrinterReady(exactMatch)) {
+            return exactMatch.name;
+        }
+        return exactMatch ? exactMatch.name : targetPrinter;
     },
 
     async testPrinter(printerName) {
         Logger.logPrinterEvent(`Dispatching real-time printer connectivity check for [${printerName}]...`);
-
         try {
             const statusMap = await this.getAllPrintersLiveStatus(true);
             const targetPrinter = await this.resolveActivePrinter(printerName);
-            
             const matched = statusMap[targetPrinter] || Object.values(statusMap).find(p => p.name.toLowerCase() === (targetPrinter || '').toLowerCase());
-            
-            let isOnline = false;
-            if (matched) {
-                isOnline = Boolean(matched.isOnline === true);
-            } else {
-                const tLower = (printerName || '').toLowerCase();
-                const isEpson = tLower.includes('epson') || tLower.includes('l3110');
-                const isHp = tLower.includes('hp') || tLower.includes('131') || tLower.includes('133') || tLower.includes('135');
-                const fallbackCandidate = Object.values(statusMap).find(p => {
-                    const lName = (p.name || '').toLowerCase();
-                    if (isEpson && (lName.includes('epson') || lName.includes('l3110'))) return true;
-                    if (isHp && (lName.includes('hp') || lName.includes('mfp'))) return true;
-                    return false;
-                });
-                if (fallbackCandidate) {
-                    isOnline = Boolean(fallbackCandidate.isOnline === true);
-                }
-            }
-
-            const tLower = (targetPrinter || printerName || '').toLowerCase();
-            const isEpson = tLower.includes('epson') || tLower.includes('l3110');
+            const isOnline = isPrinterReady(matched);
+            const isInstalled = Boolean(matched);
 
             if (isOnline) {
-                Logger.logPrinterEvent(`Real-time connection confirmed: [${targetPrinter}] is Online and Ready.`);
-                return { 
-                    success: true, 
-                    status: 'ONLINE', 
-                    printer: targetPrinter, 
-                    message: isEpson 
-                        ? `✅ Printer [${targetPrinter}] is Online, powered on, and ready to print (Color & B/W)!` 
-                        : `✅ Printer [${targetPrinter}] is Online and ready to print!`
-                };
-            } else {
-                Logger.warn('PRINTER_MANAGER', `Real-time check for [${targetPrinter}] returned offline status.`);
-                return { 
-                    success: false, 
-                    status: 'OFFLINE', 
-                    printer: targetPrinter, 
-                    message: isEpson
-                        ? `⚠️ Printer [${targetPrinter}] is currently powered off or cable disconnected. Please check connection and power switch.`
-                        : `⚠️ Printer [${targetPrinter}] is currently powered off or cable disconnected. Please check connection and power switch.`
+                return {
+                    success: true,
+                    status: 'ONLINE',
+                    installed: true,
+                    printer: targetPrinter,
+                    connection: matched.connection || '',
+                    message: `Printer [${targetPrinter}] is Online and ready (${matched.connection || 'Spooler'}).`
                 };
             }
+
+            if (!isInstalled) {
+                return {
+                    success: false,
+                    status: 'NOT_INSTALLED',
+                    installed: false,
+                    printer: targetPrinter,
+                    message: `Printer queue [${targetPrinter}] is not installed on this Windows host.`
+                };
+            }
+
+            return {
+                success: false,
+                status: 'OFFLINE',
+                installed: true,
+                printer: targetPrinter,
+                connection: matched.connection || '',
+                message: `Printer [${targetPrinter}] is currently offline/unreachable (${matched.status || 'Offline'}).`
+            };
         } catch (error) {
-            Logger.warn('PRINTER_MANAGER', `Test check fallback for ${printerName}: ${error.message}`);
-            return { success: false, status: 'OFFLINE', printer: printerName, message: `⚠️ Printer [${printerName}] is powered off or unreachable.` };
+            Logger.warn('PRINTER_MANAGER', `Test check failed for ${printerName}: ${error.message}`);
+            return { success: false, status: 'OFFLINE', installed: false, printer: printerName, message: `Printer check failed: ${error.message}` };
         }
     },
 
@@ -403,63 +450,97 @@ const PrinterManager = {
             throw new Error(`Target file to print not found: ${filePath}`);
         }
 
+        const safeCopies = Math.min(Math.max(parseInt(copies, 10) || 1, 1), printConfig.MAX_COPIES);
         const isColor = Boolean(
-            options.colorMode === 'Color' || 
-            options.isColor === true || 
+            options.colorMode === 'Color' ||
+            options.isColor === true ||
             String(options.colorMode || '').toLowerCase().includes('color')
         );
+        const paperSize = printConfig.ALLOWED_PAPER_SIZES.includes(options.paperSize) ? options.paperSize : 'A4';
+        const duplexMode = printConfig.ALLOWED_DUPLEX_MODES.includes(options.duplex) ? options.duplex : 'Simplex';
+        const orientation = printConfig.ALLOWED_ORIENTATIONS.includes(options.orientation) ? options.orientation : 'Auto';
+        const pageRangeRaw = typeof options.pageRange === 'string' ? options.pageRange.trim() : '';
+        const targetDpi = printConfig.PDF_RENDER_DPI || 300;
 
-        const settings = db.getSettings();
-        const configuredPrinter = printerName || (isColor ? 'EPSON L3110 Series' : (settings.defaultPrinter || settings.primaryPrinter || 'HP Laser MFP 131 133 135-138'));
-        
-        // Resolve active hardware driver
-        const targetPrinter = await this.resolveActivePrinter(configuredPrinter, { colorMode: isColor ? 'Color' : 'BlackWhite' });
+        const targetPrinter = await this.resolveActivePrinter(printerName, { colorMode: isColor ? 'Color' : 'BlackWhite' });
 
-        Logger.logPrinting(`Initiating direct hardware print job for [${path.basename(filePath)}] onto printer [${targetPrinter}] (${copies} copies, Mode: ${isColor ? 'Color' : 'B&W'})...`, { options });
+        // Pre-flight check: verify queue exists and HP Wi-Fi is reachable before spooling
+        const check = await this.testPrinter(targetPrinter);
+        if (!check.success) {
+            throw new Error(`Printer [${targetPrinter}] is ${check.status}: ${check.message}`);
+        }
+
+        Logger.logPrinting(`Spooling [${path.basename(filePath)}] -> [${targetPrinter}] (${safeCopies}x, ${isColor ? 'Color' : 'B&W'}, ${paperSize}, ${duplexMode}, ${orientation}${pageRangeRaw ? `, pages: ${pageRangeRaw}` : ''})`);
 
         const absPath = path.resolve(filePath);
         const ext = path.extname(absPath).toLowerCase();
+
+        // Pass all dynamic values via environment variables to avoid PowerShell quoting/injection bugs
+        const psEnv = {
+            ARKA_FILE_PATH: absPath,
+            ARKA_PRINTER_NAME: targetPrinter,
+            ARKA_COPIES: String(safeCopies),
+            ARKA_COLOR: isColor ? 'true' : 'false',
+            ARKA_PAPER_SIZE: paperSize,
+            ARKA_DUPLEX: duplexMode,
+            ARKA_ORIENTATION: orientation,
+            ARKA_PAGE_RANGE: pageRangeRaw,
+            ARKA_RENDER_DPI: String(targetDpi)
+        };
+
         let script = '';
 
-        const colorBoolStr = isColor ? '$true' : '$false';
+        const commonSetupBlock = `
+            $ErrorActionPreference = 'Stop'
+            $targetPrinter = $env:ARKA_PRINTER_NAME
+            $filePath = $env:ARKA_FILE_PATH
+            $copies = [int]$env:ARKA_COPIES
+            $isColor = ($env:ARKA_COLOR -eq 'true')
+            $paperName = $env:ARKA_PAPER_SIZE
+            $duplexMode = $env:ARKA_DUPLEX
+            $orientPref = $env:ARKA_ORIENTATION
+            $pageRangeRaw = $env:ARKA_PAGE_RANGE
+            $renderDpi = [int]$env:ARKA_RENDER_DPI
 
-        // Direct hardware image spooling via .NET System.Drawing (100% background, no Windows dialogs, strictly A4 Sheet)
+            Add-Type -AssemblyName System.Drawing
+            $pd = New-Object System.Drawing.Printing.PrintDocument
+            $pd.PrinterSettings.PrinterName = $targetPrinter
+            if (-not $pd.PrinterSettings.IsValid) {
+                throw "Windows reports printer queue '$targetPrinter' is invalid or not installed."
+            }
+            $pd.PrinterSettings.Copies = $copies
+            $pd.DefaultPageSettings.Color = $isColor
+            try { $pd.PrinterSettings.DefaultPageSettings.Color = $isColor } catch {}
+
+            if ($duplexMode -eq 'Vertical' -and $pd.PrinterSettings.CanDuplex) {
+                $pd.PrinterSettings.Duplex = [System.Drawing.Printing.Duplex]::Vertical
+            } elseif ($duplexMode -eq 'Horizontal' -and $pd.PrinterSettings.CanDuplex) {
+                $pd.PrinterSettings.Duplex = [System.Drawing.Printing.Duplex]::Horizontal
+            } else {
+                try { $pd.PrinterSettings.Duplex = [System.Drawing.Printing.Duplex]::Simplex } catch {}
+            }
+
+            $targetKind = switch ($paperName) {
+                'Letter' { [System.Drawing.Printing.PaperKind]::Letter }
+                'Legal'  { [System.Drawing.Printing.PaperKind]::Legal }
+                default  { [System.Drawing.Printing.PaperKind]::A4 }
+            }
+            $matchedPaper = $pd.PrinterSettings.PaperSizes | Where-Object { $_.Kind -eq $targetKind -or $_.PaperName -like "*$paperName*" } | Select-Object -First 1
+            if ($matchedPaper) {
+                $pd.DefaultPageSettings.PaperSize = $matchedPaper
+            }
+            $pd.DefaultPageSettings.Margins = New-Object System.Drawing.Printing.Margins(0, 0, 0, 0)
+            $pd.OriginAtMargins = $false
+        `;
+
         if (['.png', '.jpg', '.jpeg', '.bmp', '.gif', '.webp'].includes(ext)) {
             script = `
                 try {
-                    # Automatically purge any previous stuck error jobs on target printer
-                    try {
-                        Get-PrintJob -PrinterName "${targetPrinter.replace(/'/g, "''")}" -ErrorAction SilentlyContinue | Where-Object { $_.JobStatus -like '*Error*' } | Remove-PrintJob -ErrorAction SilentlyContinue
-                    } catch {}
-
-                    # Ensure printer is not in WorkOffline state
-                    $p = Get-WmiObject -Class Win32_Printer -Filter "Name='${targetPrinter.replace(/'/g, "''")}'" -ErrorAction SilentlyContinue
-                    if ($p -and $p.WorkOffline) {
-                        try { $p.WorkOffline = $false; $null = $p.Put() } catch {}
-                    }
-
-                    Add-Type -AssemblyName System.Drawing
-                    $img = [System.Drawing.Image]::FromFile("${absPath}")
-                    $pd = New-Object System.Drawing.Printing.PrintDocument
-                    $pd.PrinterSettings.PrinterName = "${targetPrinter}"
-                    $pd.PrinterSettings.Copies = ${copies}
-                    
-                    # Color Mode configuration: Color ($true) or B/W Monochrome ($false)
-                    $pd.DefaultPageSettings.Color = ${colorBoolStr}
-                    try { $pd.PrinterSettings.DefaultPageSettings.Color = ${colorBoolStr} } catch {}
-
-                    # Auto-detect Landscape vs Portrait orientation based on image dimensions
-                    $isLandscape = $img.Width -gt $img.Height
+                    ${commonSetupBlock}
+                    $img = [System.Drawing.Image]::FromFile($filePath)
+                    $isLandscape = if ($orientPref -eq 'Landscape') { $true } elseif ($orientPref -eq 'Portrait') { $false } else { $img.Width -gt $img.Height }
                     $pd.DefaultPageSettings.Landscape = $isLandscape
                     try { $pd.PrinterSettings.DefaultPageSettings.Landscape = $isLandscape } catch {}
-
-                    # Strictly enforce A4 Sheet Paper (Kind 9 = A4 standard)
-                    $a4Paper = $pd.PrinterSettings.PaperSizes | Where-Object { $_.Kind -eq [System.Drawing.Printing.PaperKind]::A4 -or $_.PaperName -like '*A4*' } | Select-Object -First 1
-                    if ($a4Paper) {
-                        $pd.DefaultPageSettings.PaperSize = $a4Paper
-                    }
-                    $pd.DefaultPageSettings.Margins = New-Object System.Drawing.Printing.Margins(0, 0, 0, 0)
-                    $pd.OriginAtMargins = $false
 
                     $pd.add_PrintPage({
                         param($sender, $e)
@@ -469,31 +550,21 @@ const PrinterManager = {
                         $destX = [int]($e.PageBounds.X + ($e.PageBounds.Width - $destW) / 2)
                         $destY = [int]($e.PageBounds.Y + ($e.PageBounds.Height - $destH) / 2)
                         $e.Graphics.DrawImage($img, $destX, $destY, $destW, $destH)
+                        $e.HasMorePages = $false
                     })
                     $pd.Print()
                     $img.Dispose()
-                    Write-Host "PRINT_SUCCESS"
+                    $pd.Dispose()
+                    Write-Output "PRINT_SUCCESS"
                 } catch {
                     Write-Error $_.Exception.Message
                     exit 1
                 }
             `;
         } else if (ext === '.pdf') {
-            // Direct silent physical hardware PDF printing using Windows Native WinRT PDF Engine + .NET PrintDocument
             script = `
                 try {
-                    # Automatically purge any previous stuck error jobs on target printer
-                    try {
-                        Get-PrintJob -PrinterName "${targetPrinter.replace(/'/g, "''")}" -ErrorAction SilentlyContinue | Where-Object { $_.JobStatus -like '*Error*' } | Remove-PrintJob -ErrorAction SilentlyContinue
-                    } catch {}
-
-                    # Ensure printer is not in WorkOffline state
-                    $p = Get-WmiObject -Class Win32_Printer -Filter "Name='${targetPrinter.replace(/'/g, "''")}'" -ErrorAction SilentlyContinue
-                    if ($p -and $p.WorkOffline) {
-                        try { $p.WorkOffline = $false; $null = $p.Put() } catch {}
-                    }
-
-                    Add-Type -AssemblyName System.Drawing
+                    ${commonSetupBlock}
                     Add-Type -AssemblyName System.Runtime.WindowsRuntime
 
                     $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation\`1' })[0]
@@ -512,61 +583,72 @@ const PrinterManager = {
 
                     [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime] | Out-Null
                     [Windows.Data.Pdf.PdfDocument, Windows.Data.Pdf, ContentType = WindowsRuntime] | Out-Null
+                    [Windows.Data.Pdf.PdfPageRenderOptions, Windows.Data.Pdf, ContentType = WindowsRuntime] | Out-Null
                     [Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime] | Out-Null
 
-                    $fileTask = [Windows.Storage.StorageFile]::GetFileFromPathAsync("${absPath}")
-                    $file = AwaitWinRt $fileTask ([Windows.Storage.StorageFile])
-                    $pdfDocTask = [Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)
-                    $pdfDoc = AwaitWinRt $pdfDocTask ([Windows.Data.Pdf.PdfDocument])
+                    $file = AwaitWinRt ([Windows.Storage.StorageFile]::GetFileFromPathAsync($filePath)) ([Windows.Storage.StorageFile])
+                    $pdfDoc = AwaitWinRt ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)) ([Windows.Data.Pdf.PdfDocument])
+                    $totalPages = [int]$pdfDoc.PageCount
+                    if ($totalPages -le 0) { throw "PDF has no printable pages." }
 
-                    $totalPages = $pdfDoc.PageCount
-                    $global:pageIndex = 0
-
-                    $pd = New-Object System.Drawing.Printing.PrintDocument
-                    $pd.PrinterSettings.PrinterName = "${targetPrinter}"
-                    $pd.PrinterSettings.Copies = ${copies}
-                    $pd.DefaultPageSettings.Color = ${colorBoolStr}
-                    try { $pd.PrinterSettings.DefaultPageSettings.Color = ${colorBoolStr} } catch {}
-
-                    # Auto-detect PDF Page orientation (Landscape vs Portrait)
-                    if ($totalPages -gt 0) {
-                        $firstPage = $pdfDoc.GetPage(0)
-                        $pdfIsLandscape = $firstPage.Size.Width -gt $firstPage.Size.Height
-                        $pd.DefaultPageSettings.Landscape = $pdfIsLandscape
-                        try { $pd.PrinterSettings.DefaultPageSettings.Landscape = $pdfIsLandscape } catch {}
-                        $firstPage.Dispose()
+                    # Build list of 0-based page indices (respects optional pageRange like "1-3,5")
+                    $pageIndices = New-Object System.Collections.Generic.List[int]
+                    if (-not [string]::IsNullOrWhiteSpace($pageRangeRaw) -and $pageRangeRaw.ToLower() -ne 'all') {
+                        foreach ($part in $pageRangeRaw.Split(',')) {
+                            $seg = $part.Trim()
+                            if ($seg -match '^(\\d+)\\s*-\\s*(\\d+)$') {
+                                $s = [Math]::Max(1, [int]$Matches[1])
+                                $end = [Math]::Min($totalPages, [int]$Matches[2])
+                                for ($i = $s; $i -le $end; $i++) { if (-not $pageIndices.Contains($i - 1)) { $pageIndices.Add($i - 1) } }
+                            } elseif ($seg -match '^\\d+$') {
+                                $p = [int]$seg
+                                if ($p -ge 1 -and $p -le $totalPages -and (-not $pageIndices.Contains($p - 1))) { $pageIndices.Add($p - 1) }
+                            }
+                        }
+                    }
+                    if ($pageIndices.Count -eq 0) {
+                        for ($i = 0; $i -lt $totalPages; $i++) { $pageIndices.Add($i) }
                     }
 
-                    $a4Paper = $pd.PrinterSettings.PaperSizes | Where-Object { $_.Kind -eq [System.Drawing.Printing.PaperKind]::A4 -or $_.PaperName -like '*A4*' } | Select-Object -First 1
-                    if ($a4Paper) { $pd.DefaultPageSettings.PaperSize = $a4Paper }
-                    $pd.DefaultPageSettings.Margins = New-Object System.Drawing.Printing.Margins(0, 0, 0, 0)
-                    $pd.OriginAtMargins = $false
+                    $firstPage = $pdfDoc.GetPage($pageIndices[0])
+                    $pdfIsLandscape = if ($orientPref -eq 'Landscape') { $true } elseif ($orientPref -eq 'Portrait') { $false } else { $firstPage.Size.Width -gt $firstPage.Size.Height }
+                    $pd.DefaultPageSettings.Landscape = $pdfIsLandscape
+                    try { $pd.PrinterSettings.DefaultPageSettings.Landscape = $pdfIsLandscape } catch {}
+                    $firstPage.Dispose()
+
+                    # Render at target DPI (capped at 3600px max edge to prevent OOM on oversized pages)
+                    $scaleFactor = [Math]::Max(1.0, [Math]::Min(4.0, ($renderDpi / 96.0)))
+                    $global:cursor = 0
 
                     $pd.add_PrintPage({
                         param($sender, $e)
-                        if ($global:pageIndex -lt $totalPages) {
-                            $page = $pdfDoc.GetPage($global:pageIndex)
+                        if ($global:cursor -lt $pageIndices.Count) {
+                            $idx = $pageIndices[$global:cursor]
+                            $page = $pdfDoc.GetPage($idx)
+                            $renderOpts = New-Object Windows.Data.Pdf.PdfPageRenderOptions
+                            $targetW = [uint32][Math]::Min(3600, [Math]::Max(1200, [Math]::Round($page.Size.Width * $scaleFactor)))
+                            $renderOpts.DestinationWidth = $targetW
+
                             $memStream = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
-                            $renderTask = $page.RenderToStreamAsync($memStream)
-                            AwaitWinRtAction $renderTask
-                            
+                            AwaitWinRtAction ($page.RenderToStreamAsync($memStream, $renderOpts))
+
                             $netStream = [System.IO.WindowsRuntimeStreamExtensions]::AsStream($memStream)
                             $img = [System.Drawing.Image]::FromStream($netStream)
-                            
+
                             $scale = [Math]::Min($e.PageBounds.Width / $img.Width, $e.PageBounds.Height / $img.Height)
                             $destW = [int]($img.Width * $scale)
                             $destH = [int]($img.Height * $scale)
                             $destX = [int]($e.PageBounds.X + ($e.PageBounds.Width - $destW) / 2)
                             $destY = [int]($e.PageBounds.Y + ($e.PageBounds.Height - $destH) / 2)
                             $e.Graphics.DrawImage($img, $destX, $destY, $destW, $destH)
-                            
+
                             $img.Dispose()
                             $netStream.Dispose()
                             $memStream.Dispose()
                             $page.Dispose()
-                            
-                            $global:pageIndex++
-                            $e.HasMorePages = ($global:pageIndex -lt $totalPages)
+
+                            $global:cursor++
+                            $e.HasMorePages = ($global:cursor -lt $pageIndices.Count)
                         } else {
                             $e.HasMorePages = $false
                         }
@@ -574,7 +656,7 @@ const PrinterManager = {
 
                     $pd.Print()
                     $pd.Dispose()
-                    Write-Host "PRINT_SUCCESS"
+                    Write-Output "PRINT_SUCCESS"
                 } catch {
                     Write-Error $_.Exception.Message
                     exit 1
@@ -583,61 +665,42 @@ const PrinterManager = {
         } else if (['.doc', '.docx', '.rtf'].includes(ext)) {
             script = `
                 try {
-                    $word = New-Object -ComObject Word.Application -ErrorAction SilentlyContinue
-                    if ($word) {
-                        $word.Visible = $false
-                        $word.ActivePrinter = "${targetPrinter}"
-                        $doc = $word.Documents.Open("${absPath}")
-                        for ($i = 0; $i -lt ${copies}; $i++) { $doc.PrintOut() }
-                        Start-Sleep -Seconds 3
-                        $doc.Close($false)
-                        $word.Quit()
-                        Write-Host "PRINT_SUCCESS"
-                    } else {
-                        Start-Process -FilePath "${absPath}" -Verb Print -WindowStyle Hidden
-                        Write-Host "PRINT_SUCCESS"
-                    }
+                    $ErrorActionPreference = 'Stop'
+                    $word = New-Object -ComObject Word.Application -ErrorAction Stop
+                    $word.Visible = $false
+                    $word.ActivePrinter = $env:ARKA_PRINTER_NAME
+                    $doc = $word.Documents.Open($env:ARKA_FILE_PATH)
+                    $copies = [int]$env:ARKA_COPIES
+                    for ($i = 0; $i -lt $copies; $i++) { $doc.PrintOut() }
+                    Start-Sleep -Seconds 3
+                    $doc.Close($false)
+                    $word.Quit()
+                    Write-Output "PRINT_SUCCESS"
                 } catch {
                     Write-Error $_.Exception.Message
                     exit 1
                 }
             `;
         } else {
-            script = `
-                try {
-                    for ($i = 0; $i -lt ${copies}; $i++) {
-                        Start-Process -FilePath "${absPath}" -Verb Print -WindowStyle Hidden
-                        Start-Sleep -Seconds 3
-                    }
-                    Write-Host "PRINT_SUCCESS"
-                } catch {
-                    Write-Error $_.Exception.Message
-                    exit 1
-                }
-            `;
+            throw new Error(`Unsupported printable file type: ${ext}`);
         }
 
-        try {
-            const execTimeout = ext === '.pdf' ? 240000 : 35000;
-            await execPowerShell(script, execTimeout);
-            Logger.logPrinting(`Successfully spooled [${path.basename(filePath)}] directly to physical printer [${targetPrinter}] (${isColor ? 'Color' : 'B&W'})!`);
-            return { success: true, printer: targetPrinter, copies, mode: isColor ? 'Color Direct Hardware Spooler' : 'B&W Direct Hardware Spooler' };
-        } catch (error) {
-            // If HP Wi-Fi print failed, fall back immediately to the USB cable connection
-            if (targetPrinter.includes('(Wi-Fi)') && !options.isUsbFallback) {
-                Logger.warn('PRINTER_MANAGER', `HP Wi-Fi spool failed (${error.message}). Seamlessly switching to direct USB cable printer...`);
-                return await this.printFile(filePath, 'HP Laser MFP 131 133 135-138', copies, { ...options, isUsbFallback: true });
-            }
+        const execTimeout = ext === '.pdf' ? 240000 : 45000;
+        await execPowerShell(script, execTimeout, psEnv);
+        Logger.logPrinting(`Spooled [${path.basename(filePath)}] cleanly to [${targetPrinter}] (${safeCopies}x, ${isColor ? 'Color' : 'B&W'}, ${paperSize}, ${duplexMode}).`);
 
-            // Try secondary printer before giving up only if secondary is defined and different
-            const secondaryPrinter = settings.secondaryPrinter;
-            if (secondaryPrinter && secondaryPrinter !== targetPrinter && !options.isFallbackAttempt) {
-                Logger.warn('PRINTER_MANAGER', `Printer [${targetPrinter}] print failed. Trying secondary printer [${secondaryPrinter}]...`);
-                return await this.printFile(filePath, secondaryPrinter, copies, { ...options, isFallbackAttempt: true });
-            }
-            Logger.error('PRINTER_MANAGER', `Printer spool error: ${error.message}`);
-            throw new Error(`Printer [${targetPrinter}] print spool failed: ${error.message}`);
-        }
+        return {
+            success: true,
+            printer: targetPrinter,
+            copies: safeCopies,
+            colorMode: isColor ? 'Color' : 'BlackWhite',
+            paperSize,
+            duplex: duplexMode,
+            orientation,
+            pageRange: pageRangeRaw || 'all',
+            dpi: ext === '.pdf' ? targetDpi : null,
+            mode: isColor ? 'Color Direct Hardware Spooler' : 'B&W Direct Hardware Spooler'
+        };
     }
 };
 

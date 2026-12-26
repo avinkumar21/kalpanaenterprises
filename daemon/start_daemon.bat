@@ -20,13 +20,8 @@ echo [2] Checking physical printers...
 powershell -Command "Get-Printer | Where-Object { $_.Name -like '*Epson*' -or $_.Name -like '*HP*' } | Select-Object Name, PortName, PrinterStatus | Format-Table -AutoSize"
 
 echo.
-echo [3] Testing HP Wi-Fi static IP (192.168.31.2)...
-ping -n 1 -w 1000 192.168.31.2 >nul
-if %ERRORLEVEL% equ 0 (
-    echo [INFO] HP Wi-Fi Printer reachable at 192.168.31.2.
-) else (
-    echo [WARN] HP Wi-Fi unreachable. USB cable fallback is armed.
-)
+echo [3] Testing HP Wi-Fi TCP 9100 (192.168.31.2:9100)...
+powershell -NoProfile -Command "$ok = Test-NetConnection -ComputerName '192.168.31.2' -Port 9100 -InformationLevel Quiet -WarningAction SilentlyContinue; if ($ok) { Write-Host '  [INFO] HP Wi-Fi Printer reachable at 192.168.31.2:9100.' -ForegroundColor Green } else { Write-Host '  [WARN] HP Wi-Fi unreachable. B&W jobs will hold for retry (no silent Epson fallback).' -ForegroundColor Yellow }"
 
 echo.
 echo [4] Starting Print Daemon on http://localhost:5000/print...

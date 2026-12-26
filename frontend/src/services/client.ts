@@ -1,7 +1,8 @@
+export const SHOP_DESKTOP_IP = (import.meta.env?.VITE_SHOP_DESKTOP_IP as string | undefined) || '192.168.31.242';
 export const LOCAL_DAEMON_PORT = 5000;
 export const LOCAL_DAEMON_BASE = 'http://localhost:5000/api/prints';
 export const LOCAL_DAEMON_IP_BASE = 'http://127.0.0.1:5000/api/prints';
-export const SHOP_LAN_BASE = 'http://192.168.31.233:5000';
+export const SHOP_LAN_BASE = `http://${SHOP_DESKTOP_IP}:5000`;
 export const RELAY_TOPIC = 'kalpana_enterprises_tunnel_v2';
 export const RELAY_POLL_URL = `https://ntfy.sh/${RELAY_TOPIC}/json?poll=1`;
 
@@ -253,8 +254,8 @@ export async function fetchWithFallback(endpointPath: string, options?: RequestI
     'http://127.0.0.1:5000/api/prints',
     'http://localhost:8082/api/prints',
     'http://127.0.0.1:8082/api/prints',
-    'http://192.168.31.233:5000/api/prints',
-    'http://192.168.31.233:8082/api/prints'
+    `http://${SHOP_DESKTOP_IP}:5000/api/prints`,
+    `http://${SHOP_DESKTOP_IP}:8082/api/prints`
   );
 
   if (liveTunnel) {
@@ -318,7 +319,7 @@ class PrintsApi {
         status: 'OFFLINE',
         serviceName: 'ARKA Print Service (Unreachable)',
         timestamp: new Date().toISOString(),
-        watcher: { active: false, targetFolder: 'D:\\whatspp', folderExists: false, pollingIntervalMs: 2000, filesReceivedSession: 0 },
+        watcher: { active: false, targetFolder: 'D:\\Arka\\kalpana-enterprises\\prints', folderExists: false, pollingIntervalMs: 2000, filesReceivedSession: 0 },
         metrics: { filesToday: 0, pendingJobs: 0, printingJobs: 0, completedToday: 0, failedToday: 0, queueLength: 0, activePrinters: 0 },
         lastFileReceived: 'Service offline',
         lastPrintedFile: 'Service offline',

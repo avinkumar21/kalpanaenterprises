@@ -74,7 +74,7 @@ export const Logs: React.FC = () => {
           <CheckCircle2 className="w-8 h-8 text-emerald-300 shrink-0 animate-pulse" />
           <div>
             <h4 className="font-black text-sm uppercase">24/7 Watcher Loop Active</h4>
-            <p className="text-xs text-emerald-100 font-semibold">Listening on D:\WhatsApp with zero latency drops.</p>
+            <p className="text-xs text-emerald-100 font-semibold">Watching D:\Arka\kalpana-enterprises\prints (override via PRINT_DROP_FOLDER).</p>
           </div>
         </div>
 

@@ -5,12 +5,12 @@
  * Features:
  * 1. Runs 24/7 background Windows daemon on Port 5000 (REST API: http://localhost:5000/print)
  * 2. Secondary Port 8082 for existing dashboard & legacy compatibility
- * 3. Intelligent Dual-Printer Routing:
- *    - Epson printer: Always connected via USB -> binds directly to Windows Spooler
- *    - HP printer: Configured on static IP 192.168.31.2 on ARKA Wi-Fi.
- *      Pre-flight ping check: If reachable, routes via Wi-Fi; if unreachable, falls back to USB cable (USB002).
- * 4. Real-time WMI/Print Spooler API status polling + auto-clearing stuck print jobs
- * 5. Private Network Access CORS support for HTTPS web apps (Vercel) to print directly to desktop
+ * 3. Intelligent Dual-Printer Routing (configured via configs/print.config.js):
+ *    - Default (B&W): HP Wi-Fi printer queue on reserved IP via Standard TCP/IP (Port 9100)
+ *    - Color: Epson L3110 USB printer queue
+ *    - Strict fallback policy: Holds & retries B&W jobs when HP Wi-Fi is unreachable (no silent Epson ink drain)
+ * 4. Read-only WMI/CIM + PnP printer status polling (never auto-deletes operator jobs)
+ * 5. Private Network Access CORS support for Vercel HTTPS app -> Desktop print station
  */
 
 const path = require('path');

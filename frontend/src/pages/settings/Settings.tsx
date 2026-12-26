@@ -91,9 +91,9 @@ export const Settings: React.FC = () => {
               <label className="text-xs font-black uppercase tracking-wider text-amber-300 block mb-2">1️⃣ WhatsApp Download Folder (Watched 24/7)</label>
               <input
                 type="text"
-                value={settings.whatsAppFolder || 'D:\\whatspp'}
+                value={settings.whatsAppFolder || 'D:\\Arka\\kalpana-enterprises\\prints'}
                 onChange={(e) => handleChange('whatsAppFolder', e.target.value)}
-                placeholder="e.g. D:\whatspp or C:\Users\Admin\Downloads"
+                placeholder="e.g. D:\Arka\kalpana-enterprises\prints"
                 style={{ backgroundColor: '#1e293b', color: '#ffffff', border: '2px solid #38bdf8' }}
                 className="w-full rounded-xl px-4 py-3 font-mono text-sm font-bold focus:outline-none focus:ring-2 focus:ring-cyan-400 shadow-inner"
               />
@@ -225,7 +225,7 @@ export const Settings: React.FC = () => {
           </div>
 
           <p className="text-xs text-purple-200 font-bold">
-            Automatically extracts customer email attachments (PDF, PNG, JPG, DOCX) directly into your watched WhatsApp directory (<strong className="text-white underline">{settings.whatsAppFolder || 'D:\\whatspp'}</strong>) for seamless 100% automated spooling!
+            Automatically extracts customer email attachments (PDF, PNG, JPG, DOCX) directly into your watched WhatsApp directory (<strong className="text-white underline">{settings.whatsAppFolder || 'D:\\Arka\\kalpana-enterprises\\prints'}</strong>) for seamless 100% automated spooling!
           </p>
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-6 pt-1">

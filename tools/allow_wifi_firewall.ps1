@@ -1,5 +1,5 @@
-# Kalpana Enterprise V2 - 1-Click Wi-Fi Firewall Unblocker for QR Scanning
-# Run this script once as Administrator to ensure Windows Defender Firewall allows smartphones to scan & upload over Shop Wi-Fi!
+# Kalpana Enterprise V2 - Shop Wi-Fi Firewall Rule Setup (Run on SHOP DESKTOP 192.168.31.242)
+# Allows smartphones on the PRIVATE `ARKA` shop Wi-Fi LAN to reach the local print daemon & web portal.
 
 if (-Not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     Write-Host "Elevating permissions to configure Windows Defender Firewall..." -ForegroundColor Yellow
@@ -8,16 +8,13 @@ if (-Not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
 }
 
 Write-Host "=================================================================" -ForegroundColor Cyan
-Write-Host "  Kalpana Enterprise V2: Opening Shop Wi-Fi Ports (80, 8082, 3000)" -ForegroundColor Cyan
+Write-Host "  Kalpana Enterprise: Opening Shop LAN Ports (80, 5000, 8082)    " -ForegroundColor Cyan
+Write-Host "  Profile: Private (ARKA Shop Wi-Fi) only                        " -ForegroundColor Cyan
 Write-Host "=================================================================" -ForegroundColor Cyan
 
-Write-Host "`n[1/2] Removing old duplicate firewall rules..." -ForegroundColor Yellow
 netsh advfirewall firewall delete rule name="Kalpana Print Shop Ports" 2>$null | Out-Null
+netsh advfirewall firewall add rule name="Kalpana Print Shop Ports" dir=in action=allow protocol=TCP localport=80,5000,8082,3000,5173 profile=private | Out-Null
 
-Write-Host "[2/2] Adding Inbound TCP rule for incoming smartphone document drops..." -ForegroundColor Green
-netsh advfirewall firewall add rule name="Kalpana Print Shop Ports" dir=in action=allow protocol=TCP localport=80,8082,3000,5173 profile=any | Out-Null
-
-Write-Host "`n✅ SUCCESS! Windows Defender Firewall is now open for local QR code transfers." -ForegroundColor Green
-Write-Host "Any phone connected to your ARKA Wi-Fi can scan and upload directly to your D:\whatsapp queue!" -ForegroundColor Cyan
-Write-Host "=================================================================" -ForegroundColor Cyan
+Write-Host "`n[OK] Windows Defender Firewall rule added for PRIVATE network profile." -ForegroundColor Green
+Write-Host "Ensure your shop Wi-Fi profile ('ARKA') is set to Private in Windows Settings." -ForegroundColor Yellow
 Read-Host -Prompt "Press Enter to exit..."

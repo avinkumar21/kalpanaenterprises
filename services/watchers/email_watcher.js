@@ -76,7 +76,7 @@ const EmailWatcher = {
                 host: (settings.emailImapHost || 'imap.gmail.com').trim(),
                 port: Number(settings.emailImapPort) || 993,
                 tls: settings.emailImapTls !== false,
-                tlsOptions: { rejectUnauthorized: false },
+                tlsOptions: { rejectUnauthorized: process.env.IMAP_ALLOW_SELF_SIGNED === 'true' ? false : true },
                 authTimeout: 15000
             }
         };
@@ -181,7 +181,7 @@ const EmailWatcher = {
                 host: (cfg.host || 'imap.gmail.com').trim(),
                 port: Number(cfg.port) || 993,
                 tls: cfg.tls !== false,
-                tlsOptions: { rejectUnauthorized: false },
+                tlsOptions: { rejectUnauthorized: process.env.IMAP_ALLOW_SELF_SIGNED === 'true' ? false : true },
                 authTimeout: 12000
             }
         };

@@ -3,7 +3,7 @@ import { api, type QueueJob, type PrinterInfo } from '../services/client';
 import { Printer, RotateCw, Trash2, CheckCircle2, Upload, FileText, AlertCircle, Wifi, Check, Scissors, Sun, Contrast, RefreshCw, ArrowUpDown, Sparkles, Maximize2 } from 'lucide-react';
 
 const EPSON_NAME = 'EPSON L3110 Series';
-const HP_NAME = 'HP Laser MFP 131 133 135-138';
+const HP_NAME = 'HP Laser MFP 131 133 135-138 (Wi-Fi)';
 
 export const CustomerPrintDashboard: React.FC = () => {
   const [jobs, setJobs] = useState<QueueJob[]>([]);
@@ -27,7 +27,7 @@ export const CustomerPrintDashboard: React.FC = () => {
   const [contrast, setContrast] = useState(1.0);
   const [copies, setCopies] = useState(1);
   const [activeColorMode, setActiveColorMode] = useState<'Color' | 'BlackWhite'>('BlackWhite');
-  const [activePrinterName, setActivePrinterName] = useState(EPSON_NAME);
+  const [activePrinterName, setActivePrinterName] = useState(HP_NAME);
   const [previewNonce, setPreviewNonce] = useState<number>(Date.now());
   const [isAutoDetecting, setIsAutoDetecting] = useState<boolean>(false);
   const [applying, setApplying] = useState(false);
@@ -654,7 +654,7 @@ export const CustomerPrintDashboard: React.FC = () => {
             {jobs.length === 0 ? (
               <div className="h-full flex flex-col items-center justify-center text-center p-6 text-slate-600 font-bold text-sm border-2 border-dashed border-slate-300 rounded-xl" style={{ backgroundColor: '#f8fafc' }}>
                 <AlertCircle className="w-10 h-10 text-slate-400 mb-2" />
-                No customer documents found in list. Any file downloaded into <strong className="text-slate-900 underline">D:\whatspp</strong> will appear right here at the top!
+                No customer documents found in list. Any file dropped into <strong className="text-slate-900 underline">D:\Arka\kalpana-enterprises\prints</strong> will appear right here at the top!
               </div>
             ) : (
               jobs.map((job) => {

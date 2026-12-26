@@ -10,15 +10,51 @@ const PrintQueue = require('../../../services/print/queue/print_queue.js');
 const FolderWatcher = require('../../../services/watchers/folder_watcher.js');
 const EmailWatcher = require('../../../services/watchers/email_watcher.js');
 const { processDocument, mergeIdCards, detectDocumentBorders, autoCropDocument } = require('../../../services/image_processor/index.js');
+const printConfig = require('../../../configs/print.config.js');
 
 const router = express.Router();
 
-const rootDir = path.resolve(__dirname, '../../../');
-const incomingDir = path.join(rootDir, 'storage', 'incoming');
-const processedDir = path.join(rootDir, 'storage', 'processed');
+const incomingDir = printConfig.INCOMING_DIR;
+const processedDir = printConfig.PROCESSED_DIR;
 if (!fs.existsSync(incomingDir)) fs.mkdirSync(incomingDir, { recursive: true });
 if (!fs.existsSync(processedDir)) fs.mkdirSync(processedDir, { recursive: true });
-const upload = multer({ dest: incomingDir });
+
+// Validated upload handler with explicit size and extension limits
+const upload = multer({
+    dest: incomingDir,
+    limits: { fileSize: printConfig.MAX_UPLOAD_SIZE_MB * 1024 * 1024 },
+    fileFilter: (req, file, cb) => {
+        const ext = path.extname(file.originalname || '').toLowerCase();
+        if (!ext || printConfig.ALLOWED_EXTS.includes(ext)) {
+            return cb(null, true);
+        }
+        return cb(new Error(`Unsupported file extension: ${ext}`));
+    }
+});
+
+// Basic magic-byte sanity check so renamed executables/garbage cannot wedge the spooler
+function hasValidFileSignature(filePath, ext) {
+    try {
+        const stat = fs.statSync(filePath);
+        if (stat.size === 0) return false;
+        const fd = fs.openSync(filePath, 'r');
+        const buf = Buffer.alloc(12);
+        const bytesRead = fs.readSync(fd, buf, 0, 12, 0);
+        fs.closeSync(fd);
+        if (bytesRead < 4) return false;
+
+        if (ext === '.pdf') return buf.slice(0, 4).toString('ascii') === '%PDF';
+        if (ext === '.png') return buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+        if (ext === '.jpg' || ext === '.jpeg') return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+        if (ext === '.bmp') return buf[0] === 0x42 && buf[1] === 0x4d;
+        if (ext === '.webp') return buf.slice(0, 4).toString('ascii') === 'RIFF' && buf.slice(8, 12).toString('ascii') === 'WEBP';
+        if (ext === '.docx') return buf[0] === 0x50 && buf[1] === 0x4b; // ZIP container
+        if (ext === '.doc') return buf[0] === 0xd0 && buf[1] === 0xcf && buf[2] === 0x11 && buf[3] === 0xe0; // OLE CFB
+        return true;
+    } catch {
+        return false;
+    }
+}
 
 // Strips invalid/conflicting ICC color profile chunks from palette PNGs to prevent libvips interpretation space crashes
 function sanitizePngBuffer(buffer) {
@@ -40,23 +76,34 @@ function sanitizePngBuffer(buffer) {
     }
 }
 
-// Helper to get local Wi-Fi IPv4 address
+// Always report the configured SHOP DESKTOP IP (never a developer laptop IP)
 function getLocalLanIp() {
-    const os = require('os');
-    const interfaces = os.networkInterfaces();
-    if (interfaces['Wi-Fi']) {
-        const v4 = interfaces['Wi-Fi'].find(i => i.family === 'IPv4' && !i.internal);
-        if (v4) return v4.address;
-    }
-    for (const name of Object.keys(interfaces)) {
-        for (const iface of interfaces[name]) {
-            if (iface.family === 'IPv4' && !iface.internal && (iface.address.startsWith('192.168.') || iface.address.startsWith('10.') || iface.address.startsWith('172.'))) {
-                return iface.address;
-            }
-        }
-    }
-    return '192.168.31.233';
+    return printConfig.SHOP_DESKTOP_IP;
 }
+
+// GET /api/prints/config - Safe public non-secret print station configuration
+router.get('/config', (req, res) => {
+    res.json({
+        shopDesktopIp: printConfig.SHOP_DESKTOP_IP,
+        primaryPort: printConfig.PRIMARY_PORT,
+        secondaryPort: printConfig.SECONDARY_PORT,
+        hpPrinterName: printConfig.HP_PRINTER_NAME,
+        hpWifiIp: printConfig.HP_WIFI_IP,
+        hpWifiPort: printConfig.HP_WIFI_PORT,
+        epsonPrinterName: printConfig.EPSON_PRINTER_NAME,
+        dropFolder: FolderWatcher.getDropFolder(),
+        maxUploadSizeMb: printConfig.MAX_UPLOAD_SIZE_MB,
+        maxCopies: printConfig.MAX_COPIES,
+        allowedExts: printConfig.ALLOWED_EXTS,
+        allowedPaperSizes: printConfig.ALLOWED_PAPER_SIZES,
+        allowedDuplexModes: printConfig.ALLOWED_DUPLEX_MODES,
+        allowedOrientations: printConfig.ALLOWED_ORIENTATIONS,
+        allowBwToColorFallback: printConfig.ALLOW_BW_TO_COLOR_FALLBACK,
+        autoPrintDefault: printConfig.AUTO_PRINT_DEFAULT,
+        shopEmail: printConfig.SHOP_EMAIL,
+        namedTunnelConfigured: Boolean(printConfig.NAMED_TUNNEL_URL)
+    });
+});
 
 // GET /api/prints/status - Comprehensive operational health diagnostics
 router.get('/status', async (req, res) => {
@@ -102,8 +149,8 @@ router.get('/status', async (req, res) => {
 
 // GET /api/prints/printer-status - Live status check for shop printers (USB & Wi-Fi)
 router.get('/printer-status', async (req, res) => {
-    const epsonName = 'EPSON L3110 Series';
-    const hpName = 'HP508140DE1D63(HP Laser MFP 131 133 135-138)';
+        const epsonName = printConfig.EPSON_PRINTER_NAME;
+        const hpName = printConfig.HP_PRINTER_NAME;
 
     try {
         const statusMap = await PrinterManager.getAllPrintersLiveStatus(true);
@@ -666,25 +713,32 @@ router.post('/upload-document', (req, res) => {
                 }
             }
 
-            const copies = Math.min(Math.max(Number(req.body.copies) || 1, 1), 50);
+            const copies = Math.min(Math.max(Number(req.body.copies) || 1, 1), printConfig.MAX_COPIES);
             const rawColor = String(req.body.colorMode || '').toLowerCase();
             const colorMode = (rawColor.includes('color') || rawColor.includes('colour')) ? 'Color' : 'BlackWhite';
+            const paperSize = printConfig.ALLOWED_PAPER_SIZES.includes(req.body.paperSize) ? req.body.paperSize : 'A4';
+            const duplex = printConfig.ALLOWED_DUPLEX_MODES.includes(req.body.duplex) ? req.body.duplex : 'Simplex';
+            const orientation = printConfig.ALLOWED_ORIENTATIONS.includes(req.body.orientation) ? req.body.orientation : 'Auto';
+            const pageRange = typeof req.body.pageRange === 'string' ? req.body.pageRange.trim() : '';
+            const requestedPrinter = typeof req.body.printer === 'string' && req.body.printer.trim() ? req.body.printer.trim() : '';
 
-            // Retrieve universal automated prints drop folder (dynamically resolved)
+            // Retrieve universal automated prints drop folder (centralized default)
             const targetFolder = FolderWatcher.getDropFolder();
             if (!fs.existsSync(targetFolder)) {
                 fs.mkdirSync(targetFolder, { recursive: true });
             }
 
-            const allowedExts = ['.pdf', '.png', '.jpg', '.jpeg', '.docx', '.doc', '.bmp', '.webp'];
+            const allowedExts = printConfig.ALLOWED_EXTS;
             const processedOutputs = [];
+            const rejectedFiles = [];
 
             for (let i = 0; i < rawFiles.length; i++) {
                 const file = rawFiles[i];
                 const originalName = file.originalname || `document_${i + 1}.pdf`;
                 const ext = path.extname(originalName).toLowerCase();
                 
-                if (!allowedExts.includes(ext)) {
+                if (!allowedExts.includes(ext) || !hasValidFileSignature(file.path, ext)) {
+                    rejectedFiles.push(originalName);
                     if (fs.existsSync(file.path)) try { fs.unlinkSync(file.path); } catch(e){}
                     continue;
                 }
@@ -699,17 +753,26 @@ router.post('/upload-document', (req, res) => {
                 fs.copyFileSync(file.path, targetPath);
                 try { fs.unlinkSync(file.path); } catch (e) {}
 
-                Logger.info('WEB_PORTAL', `QR Counter Upload received (${i + 1}/${rawFiles.length}): [${standardizedFilename}] (${copies} Copies, ${colorMode} Mode) => Saved into [${targetFolder}].`);
+                Logger.info('WEB_PORTAL', `QR Counter Upload received (${i + 1}/${rawFiles.length}): [${standardizedFilename}] (${copies}x, ${colorMode}, ${paperSize}, ${duplex}, ${orientation}${pageRange ? `, pages:${pageRange}` : ''}) => [${targetFolder}].`);
                 processedOutputs.push(standardizedFilename);
 
-                // Immediately trigger automated processing and hardware printing
-                FolderWatcher.handleDetectedFile(targetPath).catch(err => {
+                // Pass explicit validated job metadata directly to FolderWatcher (inFlightFiles prevents duplicate triggers)
+                FolderWatcher.handleDetectedFile(targetPath, {
+                    copies,
+                    colorMode,
+                    paperSize,
+                    duplex,
+                    orientation,
+                    pageRange,
+                    printer: requestedPrinter || undefined,
+                    customerName: 'QR Upload Customer'
+                }).catch(err => {
                     Logger.error('WEB_PORTAL', `Immediate auto-print trigger error for [${standardizedFilename}]: ${err.message}`);
                 });
             }
 
             if (processedOutputs.length === 0) {
-                return res.status(400).json({ success: false, error: "No valid documents (PDF, PNG, JPG, DOCX) found in upload." });
+                return res.status(400).json({ success: false, error: "No valid documents (PDF, PNG, JPG, DOCX) found in upload.", rejectedFiles });
             }
 
             res.json({
@@ -719,9 +782,15 @@ router.post('/upload-document', (req, res) => {
                     : `All ${processedOutputs.length} documents have been sent to the printer!`,
                 filename: processedOutputs[0],
                 filenames: processedOutputs,
+                rejectedFiles,
                 fileCount: processedOutputs.length,
                 copies,
                 colorMode,
+                paperSize,
+                duplex,
+                orientation,
+                pageRange: pageRange || 'all',
+                targetPrinter: requestedPrinter || (colorMode === 'Color' ? printConfig.EPSON_PRINTER_NAME : printConfig.HP_PRINTER_NAME),
                 destination: "prints"
             });
         } catch (error) {

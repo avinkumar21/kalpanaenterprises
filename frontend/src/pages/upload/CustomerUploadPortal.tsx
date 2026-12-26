@@ -26,14 +26,14 @@ export const CustomerUploadPortal: React.FC<CustomerUploadPortalProps> = ({ isCu
   const [showQrModal, setShowQrModal] = useState(false);
   const [shopLanIp, setShopLanIp] = useState(() => {
     try {
-      if (typeof window !== 'undefined' && window.location.hostname) {
-        const host = window.location.hostname;
-        if (host.startsWith('192.168.')) {
-          return host;
+      if (typeof window !== 'undefined') {
+        const saved = window.localStorage?.getItem('arka_shop_lan_ip');
+        if (saved && saved.startsWith('192.168.')) {
+          return saved;
         }
       }
     } catch {}
-    return '192.168.31.233'; // Active Shop Wi-Fi Subnet IP
+    return (import.meta.env?.VITE_SHOP_DESKTOP_IP as string | undefined) || '192.168.31.242'; // Shop Desktop Print Station IP
   });
   const [port] = useState(() => {
     if (typeof window !== 'undefined' && window.location.port && window.location.port !== '80' && window.location.port !== '8082') {
@@ -71,14 +71,14 @@ export const CustomerUploadPortal: React.FC<CustomerUploadPortalProps> = ({ isCu
         }
       } catch {}
     }
-    return 'https://visiting-orlando-broadcast-parties.trycloudflare.com';
+    return '';
   });
   const [shopEmail, setShopEmail] = useState('print@kalpanaenterprise.com');
   const [channelHealth, setChannelHealth] = useState<any>(null);
   const [isVerifyingChannels, setIsVerifyingChannels] = useState(false);
 
-  // Distinct Channel 1: Wi-Fi Direct (Direct port 8082 to Express)
-  const wifiUrl = `http://${shopLanIp || '192.168.31.233'}:8082/prints?kiosk=true#upload`;
+  // Distinct Channel 1: Wi-Fi Direct (Direct port 8082 to Shop Desktop Express)
+  const wifiUrl = `http://${shopLanIp || '192.168.31.242'}:8082/prints?kiosk=true#upload`;
 
   // Distinct Channel 2: 4G/5G Mobile Cellular Web Tunnel (Clean Vercel Domain with embedded active tunnel param)
   const targetHost = typeof window !== 'undefined' && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1' || window.location.hostname.startsWith('192.168.'))
@@ -624,7 +624,7 @@ export const CustomerUploadPortal: React.FC<CustomerUploadPortalProps> = ({ isCu
         }
       } else if (connectionMode === 'wifi') {
         const isLocalHost = typeof window !== 'undefined' && (window.location.hostname.includes('192.168.') || window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
-        const lanUrl = isLocalHost ? '' : `http://${shopLanIp || '192.168.31.233'}:8082`;
+        const lanUrl = isLocalHost ? '' : `http://${shopLanIp || '192.168.31.242'}:8082`;
         if (lanUrl) {
           setCustomApiBase(lanUrl);
           api.setCustomApiBase(lanUrl);
@@ -1214,24 +1214,13 @@ export const CustomerUploadPortal: React.FC<CustomerUploadPortalProps> = ({ isCu
                           <button
                             type="button"
                             onClick={() => {
-                              setShopLanIp('192.168.31.233');
-                              try { window.localStorage.setItem('arka_shop_lan_ip', '192.168.31.233'); } catch(e){}
-                            }}
-                            style={{ backgroundColor: shopLanIp === '192.168.31.233' ? '#0284c7' : '#1e293b', border: '2px solid #38bdf8', color: '#ffffff' }}
-                            className="px-3 py-2.5 rounded-xl text-xs font-extrabold flex items-center justify-center gap-1.5 transition shadow cursor-pointer hover:brightness-110"
-                          >
-                            <span>🖥️ Desktop Print Station (192.168.31.233:8082 - Auto)</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
                               setShopLanIp('192.168.31.242');
                               try { window.localStorage.setItem('arka_shop_lan_ip', '192.168.31.242'); } catch(e){}
                             }}
-                            style={{ backgroundColor: shopLanIp === '192.168.31.242' ? '#059669' : '#1e293b', border: '2px solid #34d399', color: '#ffffff' }}
+                            style={{ backgroundColor: shopLanIp === '192.168.31.242' ? '#0284c7' : '#1e293b', border: '2px solid #38bdf8', color: '#ffffff' }}
                             className="px-3 py-2.5 rounded-xl text-xs font-extrabold flex items-center justify-center gap-1.5 transition shadow cursor-pointer hover:brightness-110"
                           >
-                            <span>💻 Alternate / Laptop (192.168.31.242:8082)</span>
+                            <span>🖥️ Desktop Print Station (192.168.31.242:8082)</span>
                           </button>
                         </div>
                         <input
@@ -1241,7 +1230,7 @@ export const CustomerUploadPortal: React.FC<CustomerUploadPortalProps> = ({ isCu
                             setShopLanIp(e.target.value);
                             try { window.localStorage.setItem('arka_shop_lan_ip', e.target.value); } catch(err){}
                           }}
-                          placeholder="e.g. 192.168.31.233"
+                          placeholder="e.g. 192.168.31.242"
                           style={{ backgroundColor: '#0f172a', color: '#ffffff', border: '2px solid #38bdf8' }}
                           className="w-full rounded-xl px-4 py-3 font-mono text-base font-black focus:outline-none focus:ring-2 focus:ring-cyan-400 shadow-inner"
                         />
@@ -1511,9 +1500,10 @@ export const CustomerUploadPortal: React.FC<CustomerUploadPortalProps> = ({ isCu
                 type="button"
                 onClick={() => {
                   setConnectionMode('mobile');
-                  const tUrl = publicTunnelUrl || 'https://info-appropriations-michelle-distribution.trycloudflare.com';
-                  setCustomApiBase(tUrl);
-                  api.setCustomApiBase(tUrl);
+                  if (publicTunnelUrl) {
+                    setCustomApiBase(publicTunnelUrl);
+                    api.setCustomApiBase(publicTunnelUrl);
+                  }
                 }}
                 className={`py-2.5 px-3 rounded-xl text-xs font-black uppercase tracking-wider border transition cursor-pointer flex items-center justify-center gap-1.5 ${
                   connectionMode === 'mobile'
@@ -1527,7 +1517,7 @@ export const CustomerUploadPortal: React.FC<CustomerUploadPortalProps> = ({ isCu
                 type="button"
                 onClick={() => {
                   setConnectionMode('wifi');
-                  const lanUrl = `http://${shopLanIp || '192.168.31.233'}:8082`;
+                  const lanUrl = `http://${shopLanIp || '192.168.31.242'}:8082`;
                   setCustomApiBase(lanUrl);
                   api.setCustomApiBase(lanUrl);
                 }}

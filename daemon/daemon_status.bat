@@ -17,13 +17,8 @@ curl.exe -s --max-time 3 http://localhost:5000/health
 echo.
 
 echo.
-echo [3] HP Printer Wi-Fi Connectivity (192.168.31.2)...
-ping -n 1 -w 1000 192.168.31.2 >nul
-if %ERRORLEVEL% equ 0 (
-    echo   [OK] Ping to 192.168.31.2 SUCCEEDED (Wi-Fi Online).
-) else (
-    echo   [WARN] Ping to 192.168.31.2 FAILED (USB Fallback will be used).
-)
+echo [3] HP Printer Wi-Fi Connectivity (192.168.31.2:9100)...
+powershell -NoProfile -Command "$ok = Test-NetConnection -ComputerName '192.168.31.2' -Port 9100 -InformationLevel Quiet -WarningAction SilentlyContinue; if ($ok) { Write-Host '  [OK] TCP 9100 to 192.168.31.2 SUCCEEDED (Wi-Fi Online).' -ForegroundColor Green } else { Write-Host '  [WARN] TCP 9100 to 192.168.31.2 FAILED (B&W jobs held for retry; no silent Epson fallback).' -ForegroundColor Yellow }"
 
 echo.
 echo [4] Windows Printers & Spooler Health...
