@@ -518,10 +518,9 @@ export const CustomerPrintDashboard: React.FC = () => {
 
           {/* PRINTER 2: HP LASER MFP (USB + Wi-Fi) */}
           {(() => {
-            const hpOnline = (printerStatus[HP_NAME] === 'Online' ||
+            const hpOnline = printerStatus[HP_NAME] === 'Online' ||
               printerStatus['HP Laser MFP 131 133 135-138'] === 'Online' ||
-              printerStatus['HP Laser MFP 131 133 135-138 (Wi-Fi)'] === 'Online') &&
-              printerStatus['HP Laser MFP 131 133 135-138'] !== 'Offline';
+              printerStatus['HP Laser MFP 131 133 135-138 (Wi-Fi)'] === 'Online';
             return (
               <div
                 style={hpOnline

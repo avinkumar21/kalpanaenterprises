@@ -34,6 +34,7 @@ export const PrintsModule: React.FC = () => {
   const [section3Open, setSection3Open] = useState(false);
   const [incomingAlert, setIncomingAlert] = useState<{ fileName: string; timestamp: string } | null>(null);
   const [lastKnownFile, setLastKnownFile] = useState<string | null>(null);
+  const [serverOnline, setServerOnline] = useState<boolean>(false);
 
   React.useEffect(() => {
     if (isCustomerKiosk) return; // Ignore operator notification banners in customer QR scan mode
@@ -42,6 +43,9 @@ export const PrintsModule: React.FC = () => {
     const checkNewFiles = async () => {
       try {
         const status = await api.fetchStatus();
+        if (isMounted) {
+          setServerOnline(Boolean(status && status.status === 'ONLINE'));
+        }
         if (isMounted && status && status.lastFileReceived && status.lastFileReceived !== 'None yet' && status.lastFileReceived !== 'Service offline') {
           setLastKnownFile(prev => {
             if (prev !== null && prev !== status.lastFileReceived) {
@@ -105,8 +109,11 @@ export const PrintsModule: React.FC = () => {
               <h1 className="text-xl md:text-2xl font-black tracking-tight uppercase drop-shadow-md text-white">
                 ⚡ ಕಲ್ಪನ ಎಂಟರ್ಪ್ರೈಸಸ್ • KALPANA ENTERPRISES <span className="text-indigo-400">|</span> AUTO WHATSAPP PRINT ENGINE V2
               </h1>
-              <span className="px-3.5 py-1 rounded-full font-black text-xs uppercase tracking-wider shadow-md border border-emerald-500" style={{ backgroundColor: '#059669', color: '#ffffff' }}>
-                🟢 24/7 SERVER ONLINE (ಸರ್ವರ್ ಆನ್‌ಲೈನ್)
+              <span
+                className={`px-3.5 py-1 rounded-full font-black text-xs uppercase tracking-wider shadow-md border ${serverOnline ? 'border-emerald-500' : 'border-rose-500'}`}
+                style={{ backgroundColor: serverOnline ? '#059669' : '#be123c', color: '#ffffff' }}
+              >
+                {serverOnline ? '🟢 24/7 SERVER ONLINE (ಸರ್ವರ್ ಆನ್‌ಲೈನ್)' : '🔴 SERVER NOT CONNECTED (ಸರ್ವರ್ ಆಫ್‌ಲೈನ್)'}
               </span>
             </div>
           </div>

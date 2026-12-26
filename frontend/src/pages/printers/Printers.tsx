@@ -23,7 +23,10 @@ export const Printers: React.FC = () => {
   };
 
   useEffect(() => {
-    fetchPrinters();
+    fetchPrinters(false);
+    // Poll live hardware state every 8s so connecting/disconnecting a printer updates immediately
+    const interval = setInterval(() => fetchPrinters(false), 8000);
+    return () => clearInterval(interval);
   }, []);
 
   const handleTestPrint = async (printerName: string) => {
@@ -80,7 +83,11 @@ export const Printers: React.FC = () => {
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
         {loading ? (
           <div className="col-span-3 py-16 text-center text-cyan-400 font-extrabold animate-pulse text-base">
-            🔍 Interrogating physical Windows spooler print hardware...
+            🔍 Checking live printer hardware connectivity...
+          </div>
+        ) : printers.filter(p => !['onenote', 'print to pdf', 'generic', 'text only', 'fax', 'xps', 'copy 1'].some(kw => (p.name || '').toLowerCase().includes(kw))).length === 0 ? (
+          <div className="col-span-3 py-12 px-6 text-center rounded-2xl border-2 border-rose-500/60 bg-rose-950/30 text-rose-200 font-bold text-sm">
+            ⚠️ Printers Not Connected — Shop desktop print server is unreachable or no physical printers are currently connected.
           </div>
         ) : printers
           .filter(p => {
@@ -88,8 +95,10 @@ export const Printers: React.FC = () => {
             return !['onenote', 'print to pdf', 'generic', 'text only', 'fax', 'xps', 'copy 1'].some(kw => l.includes(kw));
           })
           .map((p) => {
-          const isReady = p.status === 'Ready';
-          const isPaperOut = p.status.includes('Paper Out');
+          const statusStr = String(p.status || '');
+          // Only report Connected when live backend explicitly confirms hardware is online
+          const isReady = p.isOnline === true || statusStr === 'Ready' || statusStr.startsWith('Ready ');
+          const isPaperOut = statusStr.includes('Paper Out');
           
           return (
             <div
@@ -109,12 +118,15 @@ export const Printers: React.FC = () => {
                     <div>
                       <h3 className="font-black text-white text-base leading-tight drop-shadow">{p.name}</h3>
                       <span className="text-xs text-cyan-300 block mt-1 font-bold">{p.driverName || 'Standard Driver'}</span>
+                      {(p.connection || p.portName) && (
+                        <span className="text-[11px] text-slate-300 block mt-0.5 font-mono">{p.connection || p.portName}</span>
+                      )}
                     </div>
                   </div>
                   
                   {isReady ? (
                     <span style={{ backgroundColor: '#065f46', color: '#a7f3d0' }} className="px-3 py-1.5 rounded-xl border border-emerald-400 text-xs font-black flex items-center gap-1.5 uppercase tracking-wider shrink-0 shadow-lg">
-                      <CheckCircle2 className="w-4 h-4 text-emerald-300" /> Online
+                      <CheckCircle2 className="w-4 h-4 text-emerald-300" /> Connected
                     </span>
                   ) : isPaperOut ? (
                     <span style={{ backgroundColor: '#b45309', color: '#fef3c7' }} className="px-3 py-1.5 rounded-xl border border-amber-400 text-xs font-black flex items-center gap-1.5 uppercase tracking-wider shrink-0 animate-pulse shadow-lg">
@@ -122,7 +134,7 @@ export const Printers: React.FC = () => {
                     </span>
                   ) : (
                     <span style={{ backgroundColor: '#881337', color: '#ffe4e6' }} className="px-3 py-1.5 rounded-xl border border-rose-400 text-xs font-black flex items-center gap-1.5 uppercase tracking-wider shrink-0 shadow-lg">
-                      <AlertTriangle className="w-4 h-4 text-rose-300" /> Offline
+                      <AlertTriangle className="w-4 h-4 text-rose-300" /> Not Connected
                     </span>
                   )}
                 </div>

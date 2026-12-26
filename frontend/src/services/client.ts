@@ -188,6 +188,9 @@ export interface PrinterInfo {
   id?: string;
   name: string;
   driverName: string;
+  portName?: string;
+  connection?: string;
+  isOnline?: boolean;
   status: string;
   isDefault: boolean;
   isPrimary?: boolean;
@@ -247,22 +250,31 @@ export async function fetchWithFallback(endpointPath: string, options?: RequestI
   const primaryBase = getApiBase();
   const candidateBases: string[] = [];
 
-  // 2. High-priority local desktop daemon endpoints (Port 5000 & 8082)
-  // These connect with 0ms latency when running on the shop desktop
-  candidateBases.push(
-    'http://localhost:5000/api/prints',
-    'http://127.0.0.1:5000/api/prints',
-    'http://localhost:8082/api/prints',
-    'http://127.0.0.1:8082/api/prints',
-    `http://${SHOP_DESKTOP_IP}:5000/api/prints`,
-    `http://${SHOP_DESKTOP_IP}:8082/api/prints`
-  );
+  // On HTTPS origins (Vercel), try the live HTTPS Cloudflare tunnel FIRST to avoid mixed-content blocks & slow localhost timeouts
+  const isHttpsRemote = typeof window !== 'undefined' && window.location.protocol === 'https:' && !['localhost', '127.0.0.1'].includes(window.location.hostname);
 
-  if (liveTunnel) {
-    candidateBases.push(`${liveTunnel.replace(/\/+$/, '')}/api/prints`);
+  if (isHttpsRemote) {
+    if (liveTunnel) {
+      candidateBases.push(`${liveTunnel.replace(/\/+$/, '')}/api/prints`);
+    }
+    if (primaryBase && primaryBase.startsWith('https://')) {
+      candidateBases.push(primaryBase);
+    }
+  } else {
+    candidateBases.push(
+      'http://localhost:5000/api/prints',
+      'http://127.0.0.1:5000/api/prints',
+      'http://localhost:8082/api/prints',
+      'http://127.0.0.1:8082/api/prints',
+      `http://${SHOP_DESKTOP_IP}:5000/api/prints`,
+      `http://${SHOP_DESKTOP_IP}:8082/api/prints`
+    );
+    if (liveTunnel) {
+      candidateBases.push(`${liveTunnel.replace(/\/+$/, '')}/api/prints`);
+    }
+    candidateBases.push(primaryBase);
+    candidateBases.push('/api/prints');
   }
-  candidateBases.push(primaryBase);
-  candidateBases.push('/api/prints');
 
   if (typeof window !== 'undefined') {
     const origin = window.location.origin;

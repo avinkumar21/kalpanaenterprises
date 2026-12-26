@@ -295,11 +295,13 @@ const PrinterManager = {
                     seenFamilies.set(familyKey, p);
                 } else {
                     const existing = seenFamilies.get(familyKey);
+                    const pReady = isPrinterReady(p);
+                    const eReady = isPrinterReady(existing);
                     const pIsPreferred = p.name.toLowerCase() === HP_PRINTER_NAME.toLowerCase() || p.name.toLowerCase() === EPSON_PRINTER_NAME.toLowerCase();
-                    const eIsPreferred = existing.name.toLowerCase() === HP_PRINTER_NAME.toLowerCase() || existing.name.toLowerCase() === EPSON_PRINTER_NAME.toLowerCase();
-                    if (pIsPreferred && !eIsPreferred) {
+                    // Always prefer a LIVE/ONLINE queue over an offline one so the UI reflects real hardware connectivity
+                    if (pReady && !eReady) {
                         seenFamilies.set(familyKey, p);
-                    } else if (isPrinterReady(p) && !isPrinterReady(existing) && !eIsPreferred) {
+                    } else if (pReady === eReady && pIsPreferred) {
                         seenFamilies.set(familyKey, p);
                     }
                 }

@@ -218,14 +218,10 @@ router.get('/history', (req, res) => {
     res.json(db.getHistory(limit));
 });
 
-// GET /api/prints/printers
+// GET /api/prints/printers - Always returns live hardware connectivity (debounced by 6s cache in PrinterManager)
 router.get('/printers', async (req, res) => {
     try {
-        const forceRefresh = req.query.refresh === 'true';
-        let list = db.getPrinters();
-        if (list.length === 0 || forceRefresh) {
-            list = await PrinterManager.refreshPrintersList();
-        }
+        const list = await PrinterManager.refreshPrintersList();
         res.json(list);
     } catch (error) {
         res.status(500).json({ error: error.message });
