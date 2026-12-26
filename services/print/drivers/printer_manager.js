@@ -97,7 +97,11 @@ function isEpsonQueueName(name = '') {
 
 let cachedStatus = null;
 let lastStatusFetchTime = 0;
-const CACHE_TTL_MS = 6000;
+let inFlightStatusPromise = null;
+let consecutiveStatusFailures = 0;
+let monitorTimer = null;
+const CACHE_TTL_MS = 10000;
+const MAX_STALE_MS = 35000;
 
 const PrinterManager = {
     HP_WIFI_IP: HP_WIFI_STATIC_IP,
@@ -111,6 +115,11 @@ const PrinterManager = {
         const now = Date.now();
         if (!forceRefresh && cachedStatus && (now - lastStatusFetchTime < CACHE_TTL_MS)) {
             return cachedStatus;
+        }
+
+        // Single-flight lock: NEVER spawn multiple concurrent powershell.exe scans on low-RAM desktops
+        if (inFlightStatusPromise) {
+            return inFlightStatusPromise;
         }
 
         // Read-only hardware & spooler audit — NEVER deletes operator print jobs during polling
@@ -190,47 +199,86 @@ const PrinterManager = {
             }
         `;
 
-        try {
-            const [out, isHpWifiAlive] = await Promise.all([
-                execPowerShell(script, 30000),
-                checkHpWifiConnectivity()
-            ]);
+        inFlightStatusPromise = (async () => {
+            try {
+                const [out, isHpWifiAlive] = await Promise.all([
+                    execPowerShell(script, 30000),
+                    checkHpWifiConnectivity()
+                ]);
 
-            const statusMap = {};
-            if (out) {
-                const parsed = JSON.parse(out);
-                const list = (Array.isArray(parsed) ? parsed : [parsed]).filter(Boolean);
+                const statusMap = {};
+                if (out) {
+                    const parsed = JSON.parse(out);
+                    const list = (Array.isArray(parsed) ? parsed : [parsed]).filter(Boolean);
 
-                for (const item of list) {
-                    const lName = (item.name || '').toLowerCase();
-                    const portName = item.portName || '';
-                    const isHpWifi = lName.includes('(wi-fi)') || portName === `IP_${HP_WIFI_STATIC_IP}` || portName.includes(HP_WIFI_STATIC_IP);
-                    const isHpUsb = isHpQueueName(lName) && !isHpWifi && portName.toUpperCase().startsWith('USB');
-                    const isEpson = isEpsonQueueName(lName);
+                    for (const item of list) {
+                        const lName = (item.name || '').toLowerCase();
+                        const portName = item.portName || '';
+                        const isHpWifi = lName.includes('(wi-fi)') || portName === `IP_${HP_WIFI_STATIC_IP}` || portName.includes(HP_WIFI_STATIC_IP);
+                        const isHpUsb = isHpQueueName(lName) && !isHpWifi && portName.toUpperCase().startsWith('USB');
+                        const isEpson = isEpsonQueueName(lName);
 
-                    if (isHpWifi) {
-                        item.connection = `Wi-Fi (${HP_WIFI_STATIC_IP}:${HP_WIFI_PORT})`;
-                        item.isOnline = Boolean(isHpWifiAlive && !item.workOffline && item.gpStatus !== 'Offline');
-                        item.status = item.isOnline ? 'Ready (Wi-Fi)' : 'Offline (Wi-Fi Unreachable)';
-                    } else if (isHpUsb) {
-                        item.connection = `USB (${portName})`;
-                        item.isOnline = Boolean(item.pnpPresent && !item.workOffline);
-                        item.status = item.isOnline ? 'Ready (USB Cable)' : 'Offline (USB Disconnected)';
-                    } else if (isEpson) {
-                        item.connection = `USB (${portName || 'Spooler'})`;
-                        item.isOnline = Boolean(item.pnpPresent && !item.workOffline);
-                        item.status = item.isOnline ? 'Ready (USB Spooler)' : 'Offline (USB Disconnected)';
+                        if (isHpWifi) {
+                            item.connection = `Wi-Fi (${HP_WIFI_STATIC_IP}:${HP_WIFI_PORT})`;
+                            item.isOnline = Boolean(isHpWifiAlive && !item.workOffline && item.gpStatus !== 'Offline');
+                            item.status = item.isOnline ? 'Ready (Wi-Fi)' : 'Offline (Wi-Fi Unreachable)';
+                        } else if (isHpUsb) {
+                            item.connection = `USB (${portName})`;
+                            item.isOnline = Boolean(item.pnpPresent && !item.workOffline);
+                            item.status = item.isOnline ? 'Ready (USB Cable)' : 'Offline (USB Disconnected)';
+                        } else if (isEpson) {
+                            item.connection = `USB (${portName || 'Spooler'})`;
+                            item.isOnline = Boolean(item.pnpPresent && !item.workOffline);
+                            item.status = item.isOnline ? 'Ready (USB Spooler)' : 'Offline (USB Disconnected)';
+                        }
+                        statusMap[item.name] = item;
                     }
-                    statusMap[item.name] = item;
                 }
+                cachedStatus = statusMap;
+                lastStatusFetchTime = Date.now();
+                consecutiveStatusFailures = 0;
+                return statusMap;
+            } catch (err) {
+                consecutiveStatusFailures += 1;
+                const ageMs = Date.now() - lastStatusFetchTime;
+                Logger.warn('PRINTER_MANAGER', `Live printer status fetch failed (#${consecutiveStatusFailures}, age=${Math.round(ageMs / 1000)}s): ${err.message}`);
+                // Only keep last verified snapshot briefly during a single transient timeout;
+                // if failures persist or snapshot is older than MAX_STALE_MS, honestly return empty/offline.
+                if (cachedStatus && consecutiveStatusFailures < 3 && ageMs < MAX_STALE_MS) {
+                    return cachedStatus;
+                }
+                cachedStatus = {};
+                return {};
+            } finally {
+                inFlightStatusPromise = null;
             }
-            cachedStatus = statusMap;
-            lastStatusFetchTime = Date.now();
-            return statusMap;
-        } catch (err) {
-            Logger.warn('PRINTER_MANAGER', `Live printer status fetch failed: ${err.message}`);
-            return cachedStatus || {};
+        })();
+
+        return inFlightStatusPromise;
+    },
+
+    // Gentle single-flight background monitor so HTTP endpoints respond in <2ms with zero PowerShell stampede
+    startLiveMonitor(intervalMs = 12000) {
+        this.stopLiveMonitor();
+        this.getAllPrintersLiveStatus(true).catch(() => {});
+        monitorTimer = setInterval(() => {
+            this.getAllPrintersLiveStatus(true).catch(() => {});
+        }, Math.max(8000, intervalMs));
+    },
+
+    stopLiveMonitor() {
+        if (monitorTimer) {
+            clearInterval(monitorTimer);
+            monitorTimer = null;
         }
+    },
+
+    getStatusSnapshotMeta() {
+        return {
+            checkedAt: lastStatusFetchTime ? new Date(lastStatusFetchTime).toISOString() : null,
+            ageMs: lastStatusFetchTime ? Date.now() - lastStatusFetchTime : null,
+            consecutiveFailures: consecutiveStatusFailures
+        };
     },
 
     async validateStartupHealth() {
@@ -270,10 +318,10 @@ const PrinterManager = {
         return report;
     },
 
-    async refreshPrintersList() {
+    async refreshPrintersList(forceRefresh = false) {
         Logger.logPrinterEvent("Scanning system for installed Windows printers with live hardware status...");
         try {
-            const statusMap = await this.getAllPrintersLiveStatus(true);
+            const statusMap = await this.getAllPrintersLiveStatus(forceRefresh);
             const rawList = Object.values(statusMap);
 
             const unwantedKeywords = ['onenote', 'print to pdf', 'generic', 'text only', 'fax', 'xps', 'root print queue', 'virtual'];

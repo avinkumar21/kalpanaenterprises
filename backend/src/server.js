@@ -287,7 +287,8 @@ const server = app.listen(PORT, '0.0.0.0', async () => {
     }
 
     await PrinterManager.validateStartupHealth();
-    await PrinterManager.refreshPrintersList();
+    await PrinterManager.refreshPrintersList(false);
+    PrinterManager.startLiveMonitor(12000);
     PrintQueue.start(2500);
     FolderWatcher.start();
     EmailWatcher.start();
@@ -302,6 +303,7 @@ function handleShutdown(signal) {
     EmailWatcher.stop();
     PrintQueue.stop();
     ChannelHealthService.stop();
+    PrinterManager.stopLiveMonitor();
     if (secondaryServer) secondaryServer.close();
     server.close(() => {
         console.log('ARKA Print Engine Server terminated safely.');

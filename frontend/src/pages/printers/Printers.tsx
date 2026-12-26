@@ -9,13 +9,27 @@ export const Printers: React.FC = () => {
   const [testingPrinter, setTestingPrinter] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<string | null>(null);
 
+  const failStreakRef = React.useRef(0);
+
   const fetchPrinters = async (force = false) => {
     try {
       if (force) setRefreshing(true);
       const data = await api.getPrinters(force);
-      setPrinters(data);
+      if (Array.isArray(data) && data.length > 0) {
+        failStreakRef.current = 0;
+        setPrinters(data);
+      } else {
+        failStreakRef.current += 1;
+        if (force || failStreakRef.current >= 2) {
+          setPrinters([]);
+        }
+      }
     } catch (e) {
       console.error(e);
+      failStreakRef.current += 1;
+      if (force || failStreakRef.current >= 2) {
+        setPrinters([]);
+      }
     } finally {
       setLoading(false);
       setRefreshing(false);

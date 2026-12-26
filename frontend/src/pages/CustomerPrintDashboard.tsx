@@ -189,14 +189,7 @@ export const CustomerPrintDashboard: React.FC = () => {
       setJobs(combined);
       setPrinters(printerData);
 
-      try {
-        const pStatus = await api.fetchPrinterStatus();
-        if (pStatus && typeof pStatus === 'object') {
-          setPrinterStatus(pStatus);
-        }
-      } catch (e) {}
-
-      const activePrinters = printerData.filter(p => p.status === 'Ready');
+      const activePrinters = printerData.filter(p => p.isOnline === true || String(p.status || '').startsWith('Ready'));
       if (activePrinters.length > 0 && !activePrinterName) {
         setActivePrinterName(activePrinters[0].name);
       }
@@ -239,22 +232,34 @@ export const CustomerPrintDashboard: React.FC = () => {
 
   useEffect(() => {
     loadData();
-    const interval = setInterval(loadData, 2500);
+    const interval = setInterval(loadData, 5000);
     return () => clearInterval(interval);
   }, [sortNewest]);
 
-  // Poll printer badges quietly in background without triggering test alerts
+  // Single calm live printer status poll (avoids hammering low-RAM shop desktop)
   useEffect(() => {
+    let failStreak = 0;
     const pollPrinterStatus = async () => {
       try {
         const status = await api.fetchPrinterStatus();
-        if (status && typeof status === 'object') {
+        if (status && typeof status === 'object' && Object.keys(status).length > 0) {
+          failStreak = 0;
           setPrinterStatus(status);
+        } else {
+          failStreak += 1;
+          if (failStreak >= 2) {
+            setPrinterStatus({});
+          }
         }
-      } catch (e) { }
+      } catch {
+        failStreak += 1;
+        if (failStreak >= 2) {
+          setPrinterStatus({});
+        }
+      }
     };
     pollPrinterStatus();
-    const statusInterval = setInterval(pollPrinterStatus, 6000);
+    const statusInterval = setInterval(pollPrinterStatus, 8000);
     return () => clearInterval(statusInterval);
   }, []);
 

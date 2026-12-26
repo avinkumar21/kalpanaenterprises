@@ -153,7 +153,7 @@ router.get('/printer-status', async (req, res) => {
         const hpName = printConfig.HP_PRINTER_NAME;
 
     try {
-        const statusMap = await PrinterManager.getAllPrintersLiveStatus(true);
+        const statusMap = await PrinterManager.getAllPrintersLiveStatus(false);
         const allPrinters = Object.values(statusMap);
 
         const epsonPrinters = allPrinters.filter(p => (p.name || '').toLowerCase().includes('epson') || (p.name || '').toLowerCase().includes('l3110'));
@@ -218,10 +218,11 @@ router.get('/history', (req, res) => {
     res.json(db.getHistory(limit));
 });
 
-// GET /api/prints/printers - Always returns live hardware connectivity (debounced by 6s cache in PrinterManager)
+// GET /api/prints/printers - Fast cached live hardware status (single-flight lock; ?refresh=true triggers one scan)
 router.get('/printers', async (req, res) => {
     try {
-        const list = await PrinterManager.refreshPrintersList();
+        const forceRefresh = req.query.refresh === 'true';
+        const list = await PrinterManager.refreshPrintersList(forceRefresh);
         res.json(list);
     } catch (error) {
         res.status(500).json({ error: error.message });

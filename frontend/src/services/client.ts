@@ -243,7 +243,7 @@ export interface LogEntry {
 
 export async function fetchWithFallback(endpointPath: string, options?: RequestInit): Promise<Response> {
   const isUpload = options?.body instanceof FormData || endpointPath.includes('upload') || endpointPath.includes('print');
-  const timeoutMs = (options as any)?.timeout || (isUpload ? 180000 : 8000);
+  const timeoutMs = (options as any)?.timeout || (isUpload ? 180000 : 12000);
 
   // 1. Resolve active dynamic live tunnel
   const liveTunnel = await resolveLiveTunnelUrl();
