@@ -369,18 +369,18 @@ const PrinterManager = {
         if (isHp) {
             const wifiQueue = installedList.find(p => p.name.toLowerCase() === HP_PRINTER_NAME.toLowerCase())
                 || installedList.find(p => isHpQueueName(p.name) && (p.name.toLowerCase().includes('(wi-fi)') || (p.portName || '').includes(HP_WIFI_STATIC_IP)));
-            if (wifiQueue) {
+            if (wifiQueue && isPrinterReady(wifiQueue)) {
                 return wifiQueue.name;
             }
-            // Only fall back to HP USB if explicitly configured AND physically present
+            // Only fall back to HP USB if explicitly configured AND physically online (never falls back to Epson for B&W)
             if (printConfig.HP_FALLBACK_USB_NAME) {
                 const usbQueue = installedList.find(p => p.name.toLowerCase() === printConfig.HP_FALLBACK_USB_NAME.toLowerCase() && isPrinterReady(p));
                 if (usbQueue) {
-                    Logger.info('PRINTER_MANAGER', `Using configured HP USB fallback queue [${usbQueue.name}].`);
+                    Logger.info('PRINTER_MANAGER', `HP Wi-Fi offline; using configured HP USB fallback queue [${usbQueue.name}].`);
                     return usbQueue.name;
                 }
             }
-            return HP_PRINTER_NAME;
+            return wifiQueue ? wifiQueue.name : HP_PRINTER_NAME;
         }
 
         if (isEpson) {
