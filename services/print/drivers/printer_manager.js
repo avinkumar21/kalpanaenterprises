@@ -97,7 +97,7 @@ function isEpsonQueueName(name = '') {
 
 let cachedStatus = null;
 let lastStatusFetchTime = 0;
-const CACHE_TTL_MS = 2500;
+const CACHE_TTL_MS = 6000;
 
 const PrinterManager = {
     HP_WIFI_IP: HP_WIFI_STATIC_IP,
@@ -130,8 +130,8 @@ const PrinterManager = {
                     }
                 }
 
-                # Check both Printer and PrintQueue PnP classes for Windows 10/11 USB presence
-                $pnpPrinters = Get-PnpDevice -Class 'Printer','PrintQueue','USBDevice' -ErrorAction SilentlyContinue | Where-Object { $_.Present -eq $true }
+                # Check Printer/PrintQueue/USB PnP classes once (fast on low-RAM desktops)
+                $pnpAll = @(Get-PnpDevice -Class 'Printer','PrintQueue','USBDevice','USB' -ErrorAction SilentlyContinue | Where-Object { $_.Present -eq $true -and $_.Status -eq 'OK' })
                 $cimPrinters = Get-CimInstance -ClassName Win32_Printer -ErrorAction SilentlyContinue
 
                 $results = @{}
@@ -148,18 +148,13 @@ const PrinterManager = {
                     $isUsb = $portName -like 'USB*'
                     $pnpPresent = $false
                     if ($isUsb) {
-                        $matchedPnp = $pnpPrinters | Where-Object {
-                            ($_.FriendlyName -eq $name -or $_.FriendlyName -like "*$name*" -or $_.InstanceId -like "*$portName*") -and $_.Status -eq 'OK'
-                        }
-                        # Also check matching USBPRINT device in PnP Printer class
-                        if (-not $matchedPnp) {
-                            $vendorToken = if ($name -match 'EPSON|L3110') { 'EPSON' } elseif ($name -match 'HP|Laser') { 'HP' } else { '' }
-                            if ($vendorToken) {
-                                $matchedPnp = Get-PnpDevice -Class 'Printer','USB' -ErrorAction SilentlyContinue | Where-Object {
-                                    $_.Present -eq $true -and $_.Status -eq 'OK' -and ($_.FriendlyName -like "*$vendorToken*" -or $_.InstanceId -like "*USBPRINT*")
-                                }
-                            }
-                        }
+                        $vendorToken = if ($name -match 'EPSON|L3110') { 'EPSON' } elseif ($name -match 'HP|Laser') { 'HP' } else { '' }
+                        $matchedPnp = $pnpAll | Where-Object {
+                            $_.FriendlyName -eq $name -or
+                            $_.FriendlyName -like "*$name*" -or
+                            $_.InstanceId -like "*$portName*" -or
+                            ($vendorToken -and $_.Class -in @('Printer','USBDevice') -and $_.FriendlyName -like "*$vendorToken*")
+                        } | Select-Object -First 1
                         $pnpPresent = [bool]$matchedPnp
                     }
 
@@ -197,7 +192,7 @@ const PrinterManager = {
 
         try {
             const [out, isHpWifiAlive] = await Promise.all([
-                execPowerShell(script, 12000),
+                execPowerShell(script, 30000),
                 checkHpWifiConnectivity()
             ]);
 
